@@ -164,6 +164,24 @@ jobs:
         [ "$BUILD_TYPE" = "debug" ] && TARGETS="reg reg_winetest"
         ninja -C ${{steps.configure.outputs.outdir}} $TARGETS -k0
 
+    - name: Cppcheck the reg change
+      if: ${{ env.BUILD_TYPE == 'debug' }}
+      run: |
+        sudo apt-get install -y cppcheck
+        cppcheck --version
+        ninja -C ${{steps.configure.outputs.outdir}} -t compdb > "$RUNNER_TEMP/compdb.json"
+        cppcheck --project="$RUNNER_TEMP/compdb.json" \
+          --file-filter='*/base/applications/cmdutils/reg/load.c' \
+          --file-filter='*/base/applications/cmdutils/reg/reg.c' \
+          --file-filter='*/modules/rostests/winetests/reg/load.c' \
+          --file-filter='*/modules/rostests/winetests/reg/testlist.c' \
+          -D_WIN32 -D_WIN64 -D_M_AMD64 -D__x86_64__ -D__clang__ -D__GNUC__=4 \
+          '-D__has_cpp_attribute(x)=0' '-D__has_builtin(x)=0' '-D__has_attribute(x)=0' '-D__has_feature(x)=0' \
+          --enable=warning,performance,portability --platform=win64 --inline-suppr --quiet \
+          2> "${{steps.configure.outputs.outdir}}/cppcheck-reg.txt"
+        echo "cppcheck exit $?"
+        cat "${{steps.configure.outputs.outdir}}/cppcheck-reg.txt"
+
     - name: Upload the reg test
       if: ${{ always() }}
       uses: actions/upload-artifact@v7
@@ -172,6 +190,7 @@ jobs:
         path: |
           ${{steps.configure.outputs.outdir}}/modules/rostests/winetests/reg/reg_winetest.exe
           ${{steps.configure.outputs.outdir}}/base/applications/cmdutils/reg/reg.exe
+          ${{steps.configure.outputs.outdir}}/cppcheck-reg.txt
 
     - name: Collect the files to sign
       if: ${{ env.SIGNPATH == 'true' }}
