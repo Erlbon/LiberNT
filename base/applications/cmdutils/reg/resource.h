@@ -82,3 +82,8 @@
 /* query.c */
 #define STRING_VALUE_NOT_SET          450
 #define STRING_MATCHES_FOUND          451
+
+/* load.c */
+#define STRING_LOAD_USAGE             500
+#define STRING_UNLOAD_USAGE           501
+#define STRING_LOAD_UNLOAD_ROOT       502
