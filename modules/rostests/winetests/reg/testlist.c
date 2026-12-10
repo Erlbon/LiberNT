@@ -8,6 +8,7 @@ extern void func_copy(void);
 extern void func_delete(void);
 extern void func_export(void);
 extern void func_import(void);
+extern void func_load(void);
 extern void func_query(void);
 extern void func_queryfind(void);
 
@@ -18,6 +19,7 @@ const struct test winetest_testlist[] =
     { "delete", func_delete },
     { "export", func_export },
     { "import", func_import },
+    { "load", func_load },
     { "query", func_query },
     { "queryfind", func_queryfind },
     { 0, 0 }

@@ -15,7 +15,7 @@ STRINGTABLE
     STRING_USAGE, "Utilizare:\n\
   REG [operațiune] [parametri]\n\n\
 Operațiuni suportate:\n\
-  ADD | COPY | DELETE | EXPORT | IMPORT | QUERY\n\n\
+  ADD | COPY | DELETE | EXPORT | IMPORT | LOAD | QUERY | UNLOAD\n\n\
 Pentru ajutor la o operațiune specifică, tastați:\n\
   REG [operațiune] /?\n\n"
 
@@ -188,4 +188,24 @@ Pentru ajutor la o operațiune specifică, tastați:\n\
 
     STRING_COPY_SRC_DEST_SAME, "reg: Cheile sursă și destinație nu pot fi aceleași\n"
     STRING_COPY_CONFIRM, "Valoarea '%1\\%2' există deja în cheia de destinație. Doriți să o suprascrieți?"
+
+    STRING_LOAD_USAGE, "REG LOAD <key> <file>\n\n\
+  Loads a registry hive file into a new key.\n\n\
+  <key>\n\
+     The key to load the hive into.\n\n\
+     Format: ROOT\\Subkey\n\n\
+     ROOT: HKEY_LOCAL_MACHINE | HKLM or HKEY_USERS | HKU\n\n\
+     Subkey: The name of the new key under the ROOT key.\n\n\
+  <file>\n\
+     The name and path of the hive file to load.\n\n"
+
+    STRING_UNLOAD_USAGE, "REG UNLOAD <key>\n\n\
+  Unloads a registry hive loaded with REG LOAD.\n\n\
+  <key>\n\
+     The key the hive is loaded at.\n\n\
+     Format: ROOT\\Subkey\n\n\
+     ROOT: HKEY_LOCAL_MACHINE | HKLM or HKEY_USERS | HKU\n\n\
+     Subkey: The name of the key under the ROOT key.\n\n"
+
+    STRING_LOAD_UNLOAD_ROOT, "reg: The root key must be HKLM or HKU for LOAD and UNLOAD. "
 }
