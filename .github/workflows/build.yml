@@ -169,7 +169,8 @@ jobs:
       run: |
         sudo apt-get install -y cppcheck
         cppcheck --version
-        ninja -C ${{steps.configure.outputs.outdir}} -t compdb > "$RUNNER_TEMP/compdb.json"
+        ninja -C ${{steps.configure.outputs.outdir}} -t compdb > "$RUNNER_TEMP/compdb-full.json"
+        python3 -c "import json,sys; d=json.load(open(sys.argv[1])); k=[e for e in d if e['file'].endswith(('reg/load.c','reg/reg.c','reg/testlist.c'))]; json.dump(k,open(sys.argv[2],'w')); print(len(k),'entries')" "$RUNNER_TEMP/compdb-full.json" "$RUNNER_TEMP/compdb.json"
         cppcheck --project="$RUNNER_TEMP/compdb.json" \
           --file-filter='*/base/applications/cmdutils/reg/load.c' \
           --file-filter='*/base/applications/cmdutils/reg/reg.c' \
