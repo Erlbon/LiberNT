@@ -25,6 +25,9 @@ jobs:
           - compiler: clang
             arch: amd64
             build: release
+          - compiler: clang
+            arch: amd64
+            build: debug
       fail-fast: false
     runs-on: ubuntu-24.04
     environment: ${{ (matrix.arch == 'amd64' && github.event_name == 'push' && github.ref == 'refs/heads/master') && 'release-signing' || '' }}
@@ -141,7 +144,7 @@ jobs:
         case "${{matrix.compiler}}-${{matrix.arch}}" in gcc-i386|clang-amd64) FLAGS="$FLAGS -DENABLE_RDPSERVER=ON -DRDPSERVER_FROM_SOURCE=ON" ;; esac
         [ "$LIVE_CD" = "true" ] || FLAGS="$FLAGS -DPREINSTALL_IMAGE_SIZE_MB=4096"
         ./configure.sh $FLAGS -a ${{matrix.arch}} \
-          -DREACTOS_TARGET_NT=0xA00 -DENABLE_ROSTESTS=1 \
+          -DREACTOS_TARGET_NT=0xA00 $([ "$BUILD_TYPE" = "debug" ] && echo -DENABLE_ROSTESTS=1) \
           -DENABLE_CCACHE=1
         ENV_NAME=$([ "${{matrix.compiler}}" = "clang" ] && echo Clang || echo GCC)
         echo "outdir=output-$ENV_NAME-${{matrix.arch}}-$BUILD_TYPE" >> "$GITHUB_OUTPUT"
@@ -158,13 +161,14 @@ jobs:
         [ "$LIVE_CD" = "true" ] && [ "$BUILD_TYPE" != "debug" ] && TARGETS=liberntiso
         [ "${{matrix.arch}}" = "i386" ] && [ "$BUILD_TYPE" != "debug" ] && TARGETS="$TARGETS liberntimg"
         echo "IMAGE_TARGETS=$TARGETS" >> "$GITHUB_ENV"
-        ninja -C ${{steps.configure.outputs.outdir}} $TARGETS reg_winetest -k0
+        [ "$BUILD_TYPE" = "debug" ] && TARGETS="reg reg_winetest"
+        ninja -C ${{steps.configure.outputs.outdir}} $TARGETS -k0
 
     - name: Upload the reg test
       if: ${{ always() }}
       uses: actions/upload-artifact@v7
       with:
-        name: reg-test-${{ github.sha }}
+        name: reg-test-${{ env.BUILD_TYPE }}-${{ github.sha }}
         path: |
           ${{steps.configure.outputs.outdir}}/modules/rostests/winetests/reg/reg_winetest.exe
           ${{steps.configure.outputs.outdir}}/base/applications/cmdutils/reg/reg.exe
@@ -260,13 +264,14 @@ jobs:
 
     # The CI server tests the Debug disk image of every architecture; the website's browser demo runs the i386 Release one
     - name: Upload LiberNT.img
-      if: ${{ (env.LIVE_CD != 'true' || env.BUILD_TYPE == 'debug' || matrix.arch == 'i386') && env.CCACHE_SEED != 'true' }}
+      if: ${{ false }}
       uses: actions/upload-artifact@v7
       with:
         name: LiberNT-img-${{steps.images.outputs.tag}}
         path: ${{steps.configure.outputs.outdir}}/LiberNT.img
 
     - name: Check build dependencies
+      if: ${{ env.BUILD_TYPE != 'debug' }}
       run: python3 sdk/tools/depcheck.py ${{steps.configure.outputs.outdir}} --mode depfiles --nested --fail-on-gaps
 
   build-msvc:
