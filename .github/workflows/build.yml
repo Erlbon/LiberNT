@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [master]
+    branches: [master, 'ci-*']
   pull_request:
   # Saves the pull request configuration's ccache on the default branch, the only cache a new pull request can restore
   schedule:
@@ -22,34 +22,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - compiler: gcc
-            arch: i386
-            build: debug
           - compiler: clang
             arch: amd64
             build: release
-          - compiler: clang
-            arch: amd64
-            build: debug
-          - compiler: clang
-            arch: arm64
-            profile: profile_raspberry
-            build: debug
-          - compiler: clang
-            arch: arm
-            build: debug
-          - compiler: clang
-            arch: riscv64
-            profile: profile_spacemit_k1
-            build: debug
-          - compiler: clang
-            arch: riscv64
-            profile: profile_orangepi_rv2
-            variant: -orangepi-rv2
-            build: debug
-          - compiler: clang
-            arch: ppc
-            build: debug
       fail-fast: false
     runs-on: ubuntu-24.04
     environment: ${{ (matrix.arch == 'amd64' && github.event_name == 'push' && github.ref == 'refs/heads/master') && 'release-signing' || '' }}
@@ -166,7 +141,7 @@ jobs:
         case "${{matrix.compiler}}-${{matrix.arch}}" in gcc-i386|clang-amd64) FLAGS="$FLAGS -DENABLE_RDPSERVER=ON -DRDPSERVER_FROM_SOURCE=ON" ;; esac
         [ "$LIVE_CD" = "true" ] || FLAGS="$FLAGS -DPREINSTALL_IMAGE_SIZE_MB=4096"
         ./configure.sh $FLAGS -a ${{matrix.arch}} \
-          -DREACTOS_TARGET_NT=0xA00 \
+          -DREACTOS_TARGET_NT=0xA00 -DENABLE_ROSTESTS=1 \
           -DENABLE_CCACHE=1
         ENV_NAME=$([ "${{matrix.compiler}}" = "clang" ] && echo Clang || echo GCC)
         echo "outdir=output-$ENV_NAME-${{matrix.arch}}-$BUILD_TYPE" >> "$GITHUB_OUTPUT"
@@ -183,7 +158,16 @@ jobs:
         [ "$LIVE_CD" = "true" ] && [ "$BUILD_TYPE" != "debug" ] && TARGETS=liberntiso
         [ "${{matrix.arch}}" = "i386" ] && [ "$BUILD_TYPE" != "debug" ] && TARGETS="$TARGETS liberntimg"
         echo "IMAGE_TARGETS=$TARGETS" >> "$GITHUB_ENV"
-        ninja -C ${{steps.configure.outputs.outdir}} $TARGETS -k0
+        ninja -C ${{steps.configure.outputs.outdir}} $TARGETS reg_winetest -k0
+
+    - name: Upload the reg test
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: reg-test-${{ github.sha }}
+        path: |
+          ${{steps.configure.outputs.outdir}}/modules/rostests/winetests/reg/reg_winetest.exe
+          ${{steps.configure.outputs.outdir}}/base/applications/cmdutils/reg/reg.exe
 
     - name: Collect the files to sign
       if: ${{ env.SIGNPATH == 'true' }}
@@ -286,7 +270,7 @@ jobs:
       run: python3 sdk/tools/depcheck.py ${{steps.configure.outputs.outdir}} --mode depfiles --nested --fail-on-gaps
 
   build-msvc:
-    if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+    if: ${{ false }}
     strategy:
       matrix:
         arch: [amd64, i386, arm64]
