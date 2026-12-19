@@ -30,6 +30,91 @@ CheckQueryResult(SHELL_NOTIFYICONGETRECT GetRect, const NOTIFYICONIDENTIFIER& Id
     CheckRect(Rect, 0, 0, 0, 0);
 }
 
+/* What Windows sends to Shell_TrayWnd: 32-bit fields on every architecture */
+static DWORD g_Icon[9];
+static DWORD g_IconSize;
+static DWORD g_RectRequest[10];
+static DWORD g_RectRequests;
+
+static LRESULT CALLBACK
+TrayWndProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
+{
+    if (Message == WM_COPYDATA)
+    {
+        const COPYDATASTRUCT* Data = (const COPYDATASTRUCT*)lParam;
+
+        if (Data->dwData == 1 && Data->cbData >= sizeof(g_Icon))
+        {
+            CopyMemory(g_Icon, Data->lpData, sizeof(g_Icon));
+            g_IconSize = Data->cbData;
+            return TRUE;
+        }
+        if (Data->dwData == 3 && Data->cbData >= sizeof(g_RectRequest))
+        {
+            CopyMemory(g_RectRequest, Data->lpData, sizeof(g_RectRequest));
+            g_RectRequests++;
+            return g_RectRequest[1] == 1 ? MAKELPARAM(10, 20) : MAKELPARAM(30, 40);
+        }
+        return FALSE;
+    }
+    return DefWindowProcW(Window, Message, wParam, lParam);
+}
+
+static void
+CheckTrayMessages(SHELL_NOTIFYICONGETRECT GetRect)
+{
+    WNDCLASSW Class = { 0 };
+    NOTIFYICONDATAW Icon = { 0 };
+    NOTIFYICONIDENTIFIER Identifier = { sizeof(Identifier) };
+    HWND Tray;
+    RECT Rect;
+    HRESULT Result;
+
+    Class.lpfnWndProc = TrayWndProc;
+    Class.hInstance = GetModuleHandleW(NULL);
+    Class.lpszClassName = L"Shell_TrayWnd";
+    ok(RegisterClassW(&Class), "RegisterClassW failed with %lu\n", GetLastError());
+    Tray = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"", WS_POPUP,
+                           0, 0, 0, 0, NULL, NULL, Class.hInstance, NULL);
+    ok(Tray != NULL, "CreateWindowExW failed with %lu\n", GetLastError());
+    if (!Tray)
+        return;
+    SetWindowPos(Tray, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    Icon.cbSize = sizeof(Icon);
+    Icon.hWnd = Tray;
+    Icon.uID = 42;
+    Icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    Icon.uCallbackMessage = WM_APP + 1;
+    Icon.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
+    lstrcpyW(Icon.szTip, L"tip");
+    ok(Shell_NotifyIconW(NIM_ADD, &Icon), "NIM_ADD failed with %lu\n", GetLastError());
+
+    ok(g_IconSize >= 964, "cbData is %lu\n", g_IconSize);
+    ok_hex(g_Icon[0], 0x34753423);
+    ok_hex(g_Icon[1], NIM_ADD);
+    ok_hex(g_Icon[2], 956);
+    ok_hex(g_Icon[3], HandleToUlong(Tray));
+    ok_hex(g_Icon[4], 42);
+    ok_hex(g_Icon[6], WM_APP + 1);
+    ok_hex(g_Icon[7], HandleToUlong(Icon.hIcon));
+    ok_hex(g_Icon[8], MAKELONG(L't', L'i'));
+
+    Identifier.hWnd = Tray;
+    Identifier.uID = 42;
+    Result = GetRect(&Identifier, &Rect);
+    ok_hex(Result, S_OK);
+    CheckRect(Rect, 10, 20, 40, 60);
+    ok(g_RectRequests == 2, "%lu rect requests\n", g_RectRequests);
+    ok_hex(g_RectRequest[0], 0x34753423);
+    ok_hex(g_RectRequest[2], 0x20);
+    ok_hex(g_RectRequest[4], HandleToUlong(Tray));
+    ok_hex(g_RectRequest[5], 42);
+
+    DestroyWindow(Tray);
+    UnregisterClassW(Class.lpszClassName, Class.hInstance);
+}
+
 START_TEST(Shell_NotifyIconGetRect)
 {
     HMODULE Shell32 = GetModuleHandleW(L"shell32.dll");
@@ -47,6 +132,8 @@ START_TEST(Shell_NotifyIconGetRect)
         skip("Shell_NotifyIconGetRect is not exported\n");
         return;
     }
+
+    CheckTrayMessages(GetRect);
 
     Rect = g_SentinelRect;
     Result = GetRect(NULL, &Rect);
