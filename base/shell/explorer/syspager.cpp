@@ -792,7 +792,10 @@ UINT WINAPI CIconWatcher::WatcherThread(_In_opt_ LPVOID lpParam)
             TRAYNOTIFYDATAW tnid = {0};
             tnid.dwSignature = NI_NOTIFY_SIG;
             tnid.dwMessage   = NIM_DELETE;
-            CopyMemory(&tnid.nid, &Icon->IconData, Icon->IconData.cbSize);
+            tnid.nid.cbSize = sizeof(tnid.nid);
+            tnid.nid.hWnd = HandleToUlong(Icon->IconData.hWnd);
+            tnid.nid.uID = Icon->IconData.uID;
+            tnid.nid.guidItem = Icon->IconData.guidItem;
 
             COPYDATASTRUCT data;
             data.dwData = 1;
@@ -2318,6 +2321,27 @@ LRESULT CSysPagerWnd::OnTimer(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHa
     return 0;
 }
 
+static VOID
+IconDataFromTray(_Out_ NOTIFYICONDATA *Data, _In_ CONST NOTIFYICONDATA32W *Tray)
+{
+    ZeroMemory(Data, sizeof(*Data));
+    Data->cbSize = sizeof(*Data);
+    Data->hWnd = (HWND)LongToHandle(Tray->hWnd);
+    Data->uID = Tray->uID;
+    Data->uFlags = Tray->uFlags;
+    Data->uCallbackMessage = Tray->uCallbackMessage;
+    Data->hIcon = (HICON)LongToHandle(Tray->hIcon);
+    CopyMemory(Data->szTip, Tray->szTip, sizeof(Data->szTip));
+    Data->dwState = Tray->dwState;
+    Data->dwStateMask = Tray->dwStateMask;
+    CopyMemory(Data->szInfo, Tray->szInfo, sizeof(Data->szInfo));
+    Data->uTimeout = Tray->uTimeout;
+    CopyMemory(Data->szInfoTitle, Tray->szInfoTitle, sizeof(Data->szInfoTitle));
+    Data->dwInfoFlags = Tray->dwInfoFlags;
+    Data->guidItem = Tray->guidItem;
+    Data->hBalloonIcon = (HICON)LongToHandle(Tray->hBalloonIcon);
+}
+
 LRESULT CSysPagerWnd::OnCopyData(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
 {
     PCOPYDATASTRUCT cpData = (PCOPYDATASTRUCT)lParam;
@@ -2325,8 +2349,12 @@ LRESULT CSysPagerWnd::OnCopyData(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& 
     {
         /* A taskbar NotifyIcon notification */
         PTRAYNOTIFYDATAW pData = (PTRAYNOTIFYDATAW)cpData->lpData;
-        if (pData->dwSignature == NI_NOTIFY_SIG)
-            return NotifyIcon(pData->dwMessage, &pData->nid);
+        if (cpData->cbData >= sizeof(*pData) && pData->dwSignature == NI_NOTIFY_SIG)
+        {
+            NOTIFYICONDATA IconData;
+            IconDataFromTray(&IconData, &pData->nid);
+            return NotifyIcon(pData->dwMessage, &IconData);
+        }
     }
     else if (cpData->dwData == TABDMC_LOADINPROC)
     {
@@ -2334,33 +2362,23 @@ LRESULT CSysPagerWnd::OnCopyData(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& 
     }
     else if (cpData->dwData == TABDMC_NOTIFY_GETRECT)
     {
-        PTRAYNOTIFYICONGETRECTDATA Request;
-        PTRAYNOTIFYICONGETRECTRESULT Result;
-        HANDLE Mapping;
+        PTRAYNOTIFYICONGETRECTDATA Request = (PTRAYNOTIFYICONGETRECTDATA)cpData->lpData;
+        NOTIFYICONIDENTIFIER Identifier = { sizeof(Identifier) };
+        RECT Rect;
 
-        if (cpData->cbData != sizeof(*Request))
+        if (cpData->cbData < sizeof(*Request) || Request->dwSignature != NI_NOTIFY_SIG)
             return FALSE;
 
-        Request = (PTRAYNOTIFYICONGETRECTDATA)cpData->lpData;
-        if (Request->dwSignature != NI_GETRECT_SIG || !Request->MappingName[0])
+        Identifier.hWnd = (HWND)LongToHandle(Request->hWnd);
+        Identifier.uID = Request->uID;
+        Identifier.guidItem = Request->guidItem;
+        if (FAILED(Toolbar.GetIconRect(&Identifier, &Rect)))
             return FALSE;
 
-        Mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, Request->MappingName);
-        if (!Mapping)
-            return FALSE;
-
-        Result = (PTRAYNOTIFYICONGETRECTRESULT)MapViewOfFile(Mapping, FILE_MAP_WRITE, 0, 0, sizeof(*Result));
-        if (!Result)
-        {
-            CloseHandle(Mapping);
-            return FALSE;
-        }
-
-        SetRectEmpty(&Result->IconRect);
-        Result->Result = Toolbar.GetIconRect(&Request->Identifier, &Result->IconRect);
-        UnmapViewOfFile(Result);
-        CloseHandle(Mapping);
-        return TRUE;
+        if (Request->dwMessage == NI_GETRECT_POSITION)
+            return MAKELPARAM(Rect.left, Rect.top);
+        if (Request->dwMessage == NI_GETRECT_SIZE)
+            return MAKELPARAM(Rect.right - Rect.left, Rect.bottom - Rect.top);
     }
 
     return FALSE;

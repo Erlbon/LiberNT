@@ -48,15 +48,15 @@ extern "C" {
  * Taskbar interface WM_COPYDATA structures
  * See http://www.geoffchappell.com/studies/windows/shell/shell32/api/shlnot/copydata.htm
  */
-#if defined(BUILD_WOW6432)
-typedef struct _NOTIFYICONDATA64W
+/* Windows sends these 32-bit layouts to Shell_TrayWnd on every architecture, and other shells rely on it */
+typedef struct _NOTIFYICONDATA32W
 {
     DWORD cbSize;
-    UINT64 hWnd;
+    UINT32 hWnd;
     UINT uID;
     UINT uFlags;
     UINT uCallbackMessage;
-    UINT64 hIcon;
+    UINT32 hIcon;
     WCHAR szTip[128];
     DWORD dwState;
     DWORD dwStateMask;
@@ -69,65 +69,38 @@ typedef struct _NOTIFYICONDATA64W
     WCHAR szInfoTitle[64];
     DWORD dwInfoFlags;
     GUID guidItem;
-    UINT64 hBalloonIcon;
-} NOTIFYICONDATA64W;
+    UINT32 hBalloonIcon;
+} NOTIFYICONDATA32W;
 
-C_ASSERT(sizeof(NOTIFYICONDATA64W) == 0x3D0);
-C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA64W, hIcon) == 0x20);
-C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA64W, hBalloonIcon) == 0x3C8);
-
-typedef struct _NOTIFYICONIDENTIFIER64
-{
-    DWORD cbSize;
-    UINT64 hWnd;
-    UINT uID;
-    GUID guidItem;
-} NOTIFYICONIDENTIFIER64;
-
-C_ASSERT(sizeof(NOTIFYICONIDENTIFIER64) == 0x28);
-#endif
-
-#if defined(_WIN64)
-C_ASSERT(sizeof(NOTIFYICONDATAW) == 0x3D0);
-C_ASSERT(FIELD_OFFSET(NOTIFYICONDATAW, hIcon) == 0x20);
-C_ASSERT(FIELD_OFFSET(NOTIFYICONDATAW, hBalloonIcon) == 0x3C8);
-C_ASSERT(sizeof(NOTIFYICONIDENTIFIER) == 0x28);
-#endif
+C_ASSERT(sizeof(NOTIFYICONDATA32W) == 0x3BC);
 
 /* Data structure for Shell_NotifyIcon messages */
 typedef struct _TRAYNOTIFYDATAW
 {
     DWORD dwSignature;
     DWORD dwMessage;
-#if defined(BUILD_WOW6432)
-    NOTIFYICONDATA64W nid;
-#else
-    NOTIFYICONDATAW nid; // Always use the latest NOTIFYICONDATAW structure version.
-#endif
+    NOTIFYICONDATA32W nid;
 } TRAYNOTIFYDATAW, *PTRAYNOTIFYDATAW;
 // Note: One could also introduce TRAYNOTIFYDATAA
 
-#define NI_NOTIFY_SIG 0x34753423 /* TRAYNOTIFYDATA */
+#define NI_NOTIFY_SIG 0x34753423 /* TRAYNOTIFYDATA and TRAYNOTIFYICONGETRECTDATA */
 
-#define NI_GETRECT_SIG 0x3472434E /* TRAYNOTIFYICONGETRECTDATA */
-#define NI_GETRECT_MAPPING_LENGTH 64
-
+/* Sent twice by Shell_NotifyIconGetRect: for the position, then the size, as MAKELPARAM; size 0 if not found */
 typedef struct _TRAYNOTIFYICONGETRECTDATA
 {
     DWORD dwSignature;
-#if defined(BUILD_WOW6432)
-    NOTIFYICONIDENTIFIER64 Identifier;
-#else
-    NOTIFYICONIDENTIFIER Identifier;
-#endif
-    WCHAR MappingName[NI_GETRECT_MAPPING_LENGTH];
+    DWORD dwMessage;
+    DWORD cbSize;
+    DWORD dwPadding;
+    UINT32 hWnd;
+    UINT uID;
+    GUID guidItem;
 } TRAYNOTIFYICONGETRECTDATA, *PTRAYNOTIFYICONGETRECTDATA;
 
-typedef struct _TRAYNOTIFYICONGETRECTRESULT
-{
-    HRESULT Result;
-    RECT IconRect;
-} TRAYNOTIFYICONGETRECTRESULT, *PTRAYNOTIFYICONGETRECTRESULT;
+C_ASSERT(sizeof(TRAYNOTIFYICONGETRECTDATA) == 0x28);
+
+#define NI_GETRECT_POSITION 1
+#define NI_GETRECT_SIZE 2
 
 #endif /* defined (_SHELLAPI_H) || defined (_INC_SHELLAPI) */
 
