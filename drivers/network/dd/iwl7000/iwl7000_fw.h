@@ -51,6 +51,7 @@ typedef struct _IWL_FIRMWARE
     ULONG UcodeVersion;
     ULONG Build;
     ULONG Flags;
+    ULONG PhyConfig;
     IWL_FW_IMAGE Images[IwlUcodeTypeMax];
 } IWL_FIRMWARE;
 

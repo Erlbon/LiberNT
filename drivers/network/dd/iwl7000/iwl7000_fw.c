@@ -14,6 +14,7 @@
 #define IWL_UCODE_TLV_FLAGS         18
 #define IWL_UCODE_TLV_SEC_RT        19
 #define IWL_UCODE_TLV_SEC_INIT      20
+#define IWL_UCODE_TLV_PHY_SKU       23
 #define IWL_UCODE_TLV_NUM_OF_CPU    27
 #define IWL_UCODE_TLV_PAGING        32
 
@@ -87,6 +88,12 @@ IwlParseFirmware(
                 if (TlvLength < 4 || TlvLength % 4)
                     return -1;
                 Fw->Flags = IwlLe32(Data);
+                break;
+
+            case IWL_UCODE_TLV_PHY_SKU:
+                if (TlvLength != 4)
+                    return -1;
+                Fw->PhyConfig = IwlLe32(Data);
                 break;
 
             case IWL_UCODE_TLV_SEC_RT:
