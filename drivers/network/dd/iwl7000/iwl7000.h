@@ -206,6 +206,9 @@ typedef struct _IWL_DEVICE
     IWL_RX Rx;
 } IWL_DEVICE;
 
+/* iwl7000_load.c */
+NDIS_STATUS IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig);
+
 /* iwl7000_rx.c */
 NDIS_STATUS IwlRxInit(IWL_DEVICE *Dev);
 VOID IwlRxFree(IWL_DEVICE *Dev);
