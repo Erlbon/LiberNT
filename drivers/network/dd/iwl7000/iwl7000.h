@@ -144,13 +144,76 @@
 #define IWL_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM          20
 #define IWL_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX          12
 
+/* Rx flow handler (iwl-fh.h) */
+#define IWL_FH_MEM_RCSR_CHNL0               (IWL_FH_MEM_LOWER_BOUND + 0xC00)
+#define IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG    IWL_FH_MEM_RCSR_CHNL0
+#define IWL_FH_MEM_RCSR_CHNL0_RBDCB_WPTR    (IWL_FH_MEM_RCSR_CHNL0 + 0x8)
+#define IWL_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ  (IWL_FH_MEM_RCSR_CHNL0 + 0x10)
+#define IWL_FH_MEM_RSCSR_CHNL0              (IWL_FH_MEM_LOWER_BOUND + 0xBC0)
+#define IWL_FH_RSCSR_CHNL0_STTS_WPTR_REG    IWL_FH_MEM_RSCSR_CHNL0
+#define IWL_FH_RSCSR_CHNL0_RBDCB_BASE_REG   (IWL_FH_MEM_RSCSR_CHNL0 + 0x004)
+#define IWL_FH_RSCSR_CHNL0_WPTR             (IWL_FH_MEM_RSCSR_CHNL0 + 0x008)
+#define IWL_FH_RSCSR_CHNL0_RDPTR            (IWL_FH_MEM_RSCSR_CHNL0 + 0x00c)
+#define IWL_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL            0x80000000
+#define IWL_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY               0x00000004
+#define IWL_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL   0x00001000
+#define IWL_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K            0x00000000
+#define IWL_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS              4
+#define IWL_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS                20
+#define IWL_RX_RB_TIMEOUT           0x11
+#define IWL_RX_QUEUE_SIZE           256
+#define IWL_RX_QUEUE_SIZE_LOG       8
+#define IWL_CSR_INT_COALESCING      0x004
+#define IWL_CSR_INT_PERIODIC_REG    0x005
+#define IWL_CSR_INT_PERIODIC_DIS    0x00
+#define IWL_CSR_INT_PERIODIC_ENA    0xFF
+#define IWL_HOST_INT_TIMEOUT_DEF    0x40
+#define IWL_CSR_FH_INT_RX_MASK      0x40030000
+
+/* Rx buffers: 4 KB each, as FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K */
+#define IWL_RB_SIZE                 4096
+#define IWL_RX_POSTED               64
+#define IWL_FH_RSCSR_FRAME_SIZE_MSK 0x00003FFF
+#define IWL_FH_RSCSR_FRAME_INVALID  0x55550000
+#define IWL_FH_RSCSR_FRAME_ALIGN    0x40
+
+#define IWL_UCODE_ALIVE_NTFY        0x1
+#define IWL_ALIVE_STATUS_ERR        0xDEAD
+#define IWL_ALIVE_STATUS_OK         0xCAFE
+
+typedef struct _IWL_RX
+{
+    PVOID RingVa;                       /* RBD ring (1 KB) then the status block at +1 KB */
+    NDIS_PHYSICAL_ADDRESS RingPa;
+    PVOID BuffersVa;                    /* IWL_RX_POSTED buffers of IWL_RB_SIZE */
+    NDIS_PHYSICAL_ADDRESS BuffersPa;
+    USHORT SlotBuffer[IWL_RX_QUEUE_SIZE];
+    ULONG Read;
+    ULONG Write;
+} IWL_RX;
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
+    NDIS_HANDLE InterruptHandle;
     volatile UCHAR *Registers;
     ULONG RegistersLength;
     ULONG HwRev;
+    ULONG IntMask;
+    volatile LONG PendingInta;
+    volatile LONG FhTxDone;
+    volatile LONG AliveStatus;          /* 0 = none yet, else the status word of the ALIVE notification */
+    IWL_RX Rx;
 } IWL_DEVICE;
+
+/* iwl7000_rx.c */
+NDIS_STATUS IwlRxInit(IWL_DEVICE *Dev);
+VOID IwlRxFree(IWL_DEVICE *Dev);
+NDIS_STATUS IwlInterruptInit(IWL_DEVICE *Dev);
+VOID IwlInterruptFree(IWL_DEVICE *Dev);
+VOID IwlEnableInterrupts(IWL_DEVICE *Dev);
+VOID IwlEnableFwLoadInt(IWL_DEVICE *Dev);
+VOID IwlDisableInterrupts(IWL_DEVICE *Dev);
 
 /* iwl7000_hw.c */
 ULONG IwlRead32(IWL_DEVICE *Dev, ULONG Reg);
