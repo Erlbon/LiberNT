@@ -5,17 +5,101 @@
  * COPYRIGHT:   Copyright 2026 Erlbon
  */
 
-#include <ntddk.h>
-#include <ndis.h>
+#include "iwl7000.h"
 
-#define NDEBUG
-#include <debug.h>
-
-#define IWL_CSR_HW_REV              0x028
-#define IWL_CSR_HW_REV_TYPE(Rev)    (((Rev) & 0x000FFF0) >> 4)
-#define IWL_CSR_HW_REV_STEP(Rev)    ((Rev) & 0xF)
+#define IWL_FIRMWARE_PATH       L"\\SystemRoot\\system32\\drivers\\intel\\iwlwifi-7265D-29.ucode"
+#define IWL_FIRMWARE_MAX_SIZE   (4 * 1024 * 1024)
 
 static NDIS_HANDLE IwlMiniportDriverHandle;
+
+static
+NTSTATUS
+IwlReadFirmwareFile(_Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
+{
+    FILE_STANDARD_INFORMATION FileInfo;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    UNICODE_STRING Path;
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    *Buffer = NULL;
+    RtlInitUnicodeString(&Path, IWL_FIRMWARE_PATH);
+    InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwCreateFile(&Handle, GENERIC_READ | SYNCHRONIZE, &Attributes, &IoStatus, NULL,
+                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("IWL7000: firmware %ws unavailable 0x%08lx\n", IWL_FIRMWARE_PATH, Status);
+        return Status;
+    }
+
+    Status = ZwQueryInformationFile(Handle, &IoStatus, &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || FileInfo.EndOfFile.QuadPart <= 0 || FileInfo.EndOfFile.QuadPart > IWL_FIRMWARE_MAX_SIZE)
+    {
+        ZwClose(Handle);
+        return NT_SUCCESS(Status) ? STATUS_INVALID_IMAGE_FORMAT : Status;
+    }
+
+    *Length = (ULONG)FileInfo.EndOfFile.QuadPart;
+    *Buffer = ExAllocatePoolWithTag(PagedPool, *Length, IWL_TAG);
+    if (!*Buffer)
+    {
+        ZwClose(Handle);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Status = ZwReadFile(Handle, NULL, NULL, NULL, &IoStatus, *Buffer, *Length, NULL, NULL);
+    ZwClose(Handle);
+    if (!NT_SUCCESS(Status) || IoStatus.Information != *Length)
+    {
+        ExFreePoolWithTag(*Buffer, IWL_TAG);
+        *Buffer = NULL;
+        return NT_SUCCESS(Status) ? STATUS_END_OF_FILE : Status;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/* Milestone 2 bring-up probe: run the INIT image to ALIVE, then tear down. Init still fails on purpose. */
+static
+VOID
+IwlProbeFirmware(IWL_DEVICE *Dev)
+{
+    PUCHAR Raw;
+    ULONG Length;
+    IWL_FIRMWARE *Fw;
+    NDIS_STATUS Status;
+
+    if (!NT_SUCCESS(IwlReadFirmwareFile(&Raw, &Length)))
+        return;
+
+    Fw = ExAllocatePoolWithTag(PagedPool, sizeof(*Fw), IWL_TAG);
+    if (!Fw)
+    {
+        ExFreePoolWithTag(Raw, IWL_TAG);
+        return;
+    }
+
+    if (IwlParseFirmware(Raw, Length, Fw))
+    {
+        DPRINT1("IWL7000: firmware file is not a valid TLV ucode\n");
+    }
+    else if (IwlInterruptInit(Dev) == NDIS_STATUS_SUCCESS)
+    {
+        Status = IwlStartFirmware(Dev, &Fw->Images[IwlUcodeInit], Fw->PhyConfig);
+        DPRINT1("IWL7000: INIT image ucode 0x%08lx: status 0x%08lx\n", Fw->UcodeVersion, Status);
+
+        IwlDisableInterrupts(Dev);
+        IwlApmStop(Dev);
+        IwlRxFree(Dev);
+        IwlInterruptFree(Dev);
+    }
+
+    ExFreePoolWithTag(Fw, IWL_TAG);
+    ExFreePoolWithTag(Raw, IWL_TAG);
+}
 
 static
 NDIS_STATUS
@@ -26,6 +110,7 @@ IwlMiniportInitializeEx(
     _In_ PNDIS_MINIPORT_INIT_PARAMETERS InitParameters)
 {
     PNDIS_RESOURCE_LIST Resources = InitParameters->AllocatedResources;
+    IWL_DEVICE Dev;
     PVOID Registers = NULL;
     ULONG Length = 0;
     ULONG Revision;
@@ -59,6 +144,13 @@ IwlMiniportInitializeEx(
     Revision = READ_REGISTER_ULONG((PULONG)((PUCHAR)Registers + IWL_CSR_HW_REV));
     DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
             Revision, IWL_CSR_HW_REV_TYPE(Revision), IWL_CSR_HW_REV_STEP(Revision));
+
+    RtlZeroMemory(&Dev, sizeof(Dev));
+    Dev.AdapterHandle = MiniportAdapterHandle;
+    Dev.Registers = Registers;
+    Dev.RegistersLength = Length;
+    Dev.HwRev = Revision;
+    IwlProbeFirmware(&Dev);
 
     NdisMUnmapIoSpace(MiniportAdapterHandle, Registers, Length);
     return NDIS_STATUS_ADAPTER_NOT_FOUND;
