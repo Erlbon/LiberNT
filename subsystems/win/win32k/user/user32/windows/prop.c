@@ -29,16 +29,6 @@
 
 #include <user32.h>
 
-#ifndef WOW64_I386_RUNTIME
-static const WCHAR PrivatePropPrefixW[] = L"ReactOS.Dwm.";
-
-static BOOLEAN
-IsPrivatePropNameW(LPCWSTR Name)
-{
-    return !wcsncmp(Name, PrivatePropPrefixW, _countof(PrivatePropPrefixW) - 1);
-}
-#endif
-
 #define ATOM_BUFFER_SIZE 256
 
 /* INTERNAL FUNCTIONS ********************************************************/
@@ -390,10 +380,6 @@ HANDLE WINAPI
 GetPropW(HWND hWnd, LPCWSTR lpString)
 {
   ATOM Atom;
-#ifndef WOW64_I386_RUNTIME
-  HANDLE Data = NULL;
-  PPROPERTY Prop;
-#endif
   if (HIWORD(lpString))
   {
      Atom = GlobalFindAtomW(lpString);
@@ -402,15 +388,9 @@ GetPropW(HWND hWnd, LPCWSTR lpString)
   {
      Atom = LOWORD((DWORD_PTR)lpString);
   }
-#ifdef WOW64_I386_RUNTIME
-  /* The shared property list contains native pointers and cannot be walked
-   * using the 32-bit WND and PROPERTY layouts. */
+  /* The kernel walks the property list under the USER lock. Walking the shared
+   * list here faults when another thread changes it (Roda, 21 Dec 2026). */
   return NtUserGetProp(hWnd, Atom);
-#else
-  Prop = IntGetPropByFlags(hWnd, Atom, (HIWORD(lpString) && IsPrivatePropNameW(lpString)) ? (PROPERTY_FLAG_SYSTEM | PROPERTY_FLAG_PRIVATE) : 0);
-  if (Prop != NULL) Data = Prop->Data;
-  return Data;
-#endif
 }
 
 
