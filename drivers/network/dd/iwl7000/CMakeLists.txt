@@ -1,0 +1,17 @@
+#
+# PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
+# LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+# PURPOSE:     Intel 7265/3168 PCIe Native Wi-Fi miniport build rules
+# COPYRIGHT:   Copyright 2026 Erlbon
+#
+
+add_definitions(
+    -DNDIS620_MINIPORT
+    -DNDIS_MINIPORT_DRIVER
+    -DNDIS_LEGACY_DRIVER=1)
+
+add_library(iwl7000 MODULE iwl7000.c iwl7000.rc)
+set_module_type(iwl7000 kernelmodedriver)
+add_importlibs(iwl7000 ndis ntoskrnl hal)
+add_cd_file(TARGET iwl7000 DESTINATION reactos/system32/drivers NO_CAB FOR all)
+add_driver_inf(iwl7000 netiwl7000.inf)
