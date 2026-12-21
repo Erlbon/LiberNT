@@ -1,0 +1,62 @@
+/*
+ * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     Firmware (.ucode TLV) file parser interface
+ * COPYRIGHT:   Copyright 2026 Erlbon
+ */
+
+#pragma once
+
+#ifdef IWL_HOST_TEST
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t UCHAR;
+typedef uint32_t ULONG;
+typedef int BOOLEAN;
+typedef size_t SIZE_T;
+#else
+#include <ntddk.h>
+#endif
+
+#define IWL_FW_MAX_SECTIONS         64
+
+/* Offsets that stand in for a section's device address in the section list */
+#define IWL_CPU1_CPU2_SEPARATOR_SECTION 0xFFFFCCCC
+#define IWL_PAGING_SEPARATOR_SECTION    0xAAAABBBB
+
+typedef enum _IWL_UCODE_TYPE
+{
+    IwlUcodeRegular,
+    IwlUcodeInit,
+    IwlUcodeTypeMax
+} IWL_UCODE_TYPE;
+
+typedef struct _IWL_FW_SECTION
+{
+    const UCHAR *Data;
+    ULONG Length;
+    ULONG Offset;
+} IWL_FW_SECTION;
+
+typedef struct _IWL_FW_IMAGE
+{
+    IWL_FW_SECTION Sections[IWL_FW_MAX_SECTIONS];
+    ULONG NumSections;
+    BOOLEAN DualCpu;
+    ULONG PagingMemSize;
+} IWL_FW_IMAGE;
+
+typedef struct _IWL_FIRMWARE
+{
+    ULONG UcodeVersion;
+    ULONG Build;
+    ULONG Flags;
+    IWL_FW_IMAGE Images[IwlUcodeTypeMax];
+} IWL_FIRMWARE;
+
+/* Sections point into Raw, which must stay valid for as long as Fw is used. */
+int
+IwlParseFirmware(
+    const UCHAR *Raw,
+    SIZE_T Length,
+    IWL_FIRMWARE *Fw);
