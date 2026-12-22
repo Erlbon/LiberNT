@@ -53,17 +53,7 @@
 #define IWL_RX_PHY_ENERGY           28          /* non_cfg_phy[1]: antenna energy */
 #define RX_MPDU_RES_STATUS_CRC_OK       0x1
 #define RX_MPDU_RES_STATUS_OVERRUN_OK   0x2
-#define IWL_FC_BEACON               0x80        /* frame control byte 0 without the version bits */
-#define IWL_FC_PROBE_RESPONSE       0x50
-#define IWL_FC_ASSOC_RESPONSE       0x10
-#define IWL_FC_REASSOC_RESPONSE     0x30
-#define IWL_FC_DISASSOC             0xA0
-#define IWL_FC_AUTH                 0xB0
-#define IWL_FC_DEAUTH               0xC0
-#define IWL_FC_DATA                 0x08
-#define IWL_FC_QOS_DATA             0x88
-#define IWL_HDR_SIZE_NONQOS         24
-#define IWL_PROBE_RESP_IES          36          /* 24-byte header plus timestamp, interval and capability */
+#define IWL_RX_PHY_SYSTEM_TIMESTAMP 4           /* struct iwl_rx_phy_info: le32 system_timestamp, the device clock at signal acquisition */
 
 #define IWL_NVM_CHANNEL_VALID       0x0001
 #define IWL_NVM_CHANNEL_ACTIVE      0x0008      /* active scanning allowed: clear on passive-only and radar channels */
@@ -253,7 +243,7 @@ IwlHandleRxPhy(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 /* Keep the newest beacon or probe response per BSSID; the oldest entry goes when the cache is full */
 static
 VOID
-IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Channel, LONG Rssi)
+IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Channel, LONG Rssi, ULONG DeviceTime)
 {
     ULONGLONG Now = KeQueryInterruptTime(), OldestTime = MAXULONGLONG;
     ULONG Slot = MAXULONG, Oldest = 0, i;
@@ -287,6 +277,8 @@ IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Chann
     Bss->IeLength = min(IeLength, IWL_MAX_BSS_IES);
     RtlCopyMemory(Bss->Ies, Frame + IWL_PROBE_RESP_IES, Bss->IeLength);
     Bss->LastSeen = Now;
+    Bss->DeviceTime = DeviceTime;
+    Bss->IsBeacon = (Frame[0] & 0xFC) == IWL_FC_BEACON;
     NdisReleaseSpinLock(&Dev->Lock);
 }
 
@@ -329,6 +321,7 @@ IwlQueueMlmeFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength)
     else
         DPRINT1("IWL7000: MLME frame queue full, frame dropped\n");
     NdisReleaseSpinLock(&Dev->Lock);
+    KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
 }
 
 /* The oldest queued frame: copies it to Buffer and returns its length, or 0 when there is none */
@@ -424,7 +417,8 @@ IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         DPRINT1("IWL7000: %s ssid \"%s\" bssid %02x:%02x:%02x:%02x:%02x:%02x channel %u rssi %ld dBm\n",
                 FrameControl == IWL_FC_BEACON ? "beacon" : "probe response", Ssid,
                 Frame[16], Frame[17], Frame[18], Frame[19], Frame[20], Frame[21], Channel, A > B ? A : B);
-        IwlUpdateBss(Dev, Frame, FrameLength, Channel, A > B ? A : B);
+        IwlUpdateBss(Dev, Frame, FrameLength, Channel, A > B ? A : B,
+                     IwlGet32(Dev->RxPhyInfo + IWL_RX_PHY_SYSTEM_TIMESTAMP));
     }
 }
 
@@ -443,6 +437,9 @@ IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
                 DPRINT1("IWL7000: scan complete, status %u, EBS status %u\n", Packet[8 + 2], Packet[8 + 3]);
                 InterlockedExchange(&Dev->ScanStatus, Packet[8 + 2]);
             }
+            return TRUE;
+        case IWL_NTFY_TIME_EVENT:
+            IwlMlmeHandleTimeEvent(Dev, Packet, Length);
             return TRUE;
         case IWL_NTFY_RX_PHY:
             IwlHandleRxPhy(Dev, Packet, Length);
@@ -488,6 +485,8 @@ IwlScanThreadMain(PVOID Context)
             Indication.StatusBufferSize = sizeof(ScanStatus);
             NdisMIndicateStatusEx(Dev->AdapterHandle, &Indication);
         }
+
+        IwlMlmeProcess(Dev);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -500,7 +499,6 @@ IwlStartScanThread(IWL_DEVICE *Dev)
     HANDLE Handle;
     NTSTATUS Status;
 
-    KeInitializeEvent(&Dev->ScanEvent, SynchronizationEvent, FALSE);
     Status = PsCreateSystemThread(&Handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, IwlScanThreadMain, Dev);
     if (!NT_SUCCESS(Status))
         return NDIS_STATUS_RESOURCES;

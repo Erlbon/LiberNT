@@ -61,9 +61,17 @@ static NDIS_OID IwlSupportedOids[] =
     OID_DOT11_SCAN_REQUEST,
     OID_DOT11_ENUM_BSS_LIST,
     OID_DOT11_FLUSH_BSS_LIST,
+    OID_DOT11_DESIRED_BSS_TYPE,
+    OID_DOT11_DESIRED_SSID_LIST,
+    OID_DOT11_DESIRED_BSSID_LIST,
+    OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM,
+    OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM,
+    OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM,
+    OID_DOT11_PRIVACY_EXEMPTION_LIST,
+    OID_DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR,
+    OID_DOT11_CONNECT_REQUEST,
+    OID_DOT11_DISCONNECT_REQUEST,
 };
-
-#define IWL_BSS_EXPIRY_100NS    (60 * 10000000ULL)
 
 static
 ULONG
@@ -174,6 +182,90 @@ IwlSetScanRequest(IWL_DEVICE *Dev, PVOID Buffer, ULONG Length)
 
     IwlQueueScan(Dev, &Params);
     return NDIS_STATUS_SUCCESS;
+}
+
+/*
+ * The desired-network OIDs nwifi sets before OID_DOT11_CONNECT_REQUEST. Each list has one entry (an
+ * empty SSID list or an SSID of length 0 is "any", the broadcast BSSID is "any"); only the first is
+ * taken. A BSS type other than infrastructure, an authentication algorithm other than open or
+ * WPA2-PSK, and ciphers other than none or CCMP are refused (decision 3: no TKIP, no WPA3).
+ */
+static
+NDIS_STATUS
+IwlSetDesiredNetwork(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length)
+{
+    switch (Oid)
+    {
+        case OID_DOT11_DESIRED_BSS_TYPE:
+            if (Length < sizeof(ULONG))
+                return NDIS_STATUS_INVALID_LENGTH;
+            return *(PULONG)Buffer == dot11_BSS_type_independent ? NDIS_STATUS_NOT_SUPPORTED : NDIS_STATUS_SUCCESS;
+
+        case OID_DOT11_DESIRED_SSID_LIST:
+        {
+            PDOT11_SSID_LIST List = Buffer;
+
+            if (Length < FIELD_OFFSET(DOT11_SSID_LIST, SSIDs))
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (List->uNumOfEntries && Length < FIELD_OFFSET(DOT11_SSID_LIST, SSIDs) + sizeof(DOT11_SSID))
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (List->uNumOfEntries && List->SSIDs[0].uSSIDLength > IWL_MAX_SSID_LENGTH)
+                return NDIS_STATUS_INVALID_DATA;
+
+            NdisAcquireSpinLock(&Dev->Lock);
+            Dev->DesiredSsidLength = List->uNumOfEntries ? List->SSIDs[0].uSSIDLength : 0;
+            RtlCopyMemory(Dev->DesiredSsid, List->SSIDs[0].ucSSID, Dev->DesiredSsidLength);
+            NdisReleaseSpinLock(&Dev->Lock);
+            return NDIS_STATUS_SUCCESS;
+        }
+
+        case OID_DOT11_DESIRED_BSSID_LIST:
+        {
+            PDOT11_BSSID_LIST List = Buffer;
+            static const UCHAR Broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+            if (Length < FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs))
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (List->uNumOfEntries && Length < FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs) + 6)
+                return NDIS_STATUS_INVALID_LENGTH;
+
+            NdisAcquireSpinLock(&Dev->Lock);
+            Dev->HaveDesiredBssid = List->uNumOfEntries && !RtlEqualMemory(List->BSSIDs[0], Broadcast, 6);
+            if (Dev->HaveDesiredBssid)
+                RtlCopyMemory(Dev->DesiredBssid, List->BSSIDs[0], 6);
+            NdisReleaseSpinLock(&Dev->Lock);
+            return NDIS_STATUS_SUCCESS;
+        }
+
+        case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:
+        {
+            PDOT11_AUTH_ALGORITHM_LIST List = Buffer;
+
+            if (Length < FIELD_OFFSET(DOT11_AUTH_ALGORITHM_LIST, AlgorithmIds) + sizeof(ULONG) || !List->uNumOfEntries)
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (List->AlgorithmIds[0] != DOT11_AUTH_ALGO_80211_OPEN && List->AlgorithmIds[0] != DOT11_AUTH_ALGO_RSNA_PSK)
+                return NDIS_STATUS_NOT_SUPPORTED;
+            Dev->AuthAlgorithm = List->AlgorithmIds[0];
+            return NDIS_STATUS_SUCCESS;
+        }
+
+        case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:
+        case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:
+        {
+            PDOT11_CIPHER_ALGORITHM_LIST List = Buffer;
+
+            if (Length < FIELD_OFFSET(DOT11_CIPHER_ALGORITHM_LIST, AlgorithmIds) + sizeof(ULONG) || !List->uNumOfEntries)
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (List->AlgorithmIds[0] != DOT11_CIPHER_ALGO_NONE && List->AlgorithmIds[0] != DOT11_CIPHER_ALGO_CCMP)
+                return NDIS_STATUS_NOT_SUPPORTED;
+            if (Oid == OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM)
+                Dev->UnicastCipher = List->AlgorithmIds[0];
+            else
+                Dev->MulticastCipher = List->AlgorithmIds[0];
+            return NDIS_STATUS_SUCCESS;
+        }
+    }
+    return NDIS_STATUS_NOT_SUPPORTED;
 }
 
 NDIS_STATUS
@@ -298,6 +390,24 @@ IwlOidQueryDot11(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
 
         case OID_DOT11_MULTI_DOMAIN_CAPABILITY_IMPLEMENTED:
             return IwlQueryUlong(Request, FALSE);
+
+        case OID_DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR:
+        {
+            /* open with no cipher, WPA2-PSK with CCMP: the header, two counts and two pairs */
+            ULONG Buffer[7] = {0};
+            PDOT11_AUTH_CIPHER_PAIR_LIST List = (PDOT11_AUTH_CIPHER_PAIR_LIST)Buffer;
+
+            List->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+            List->Header.Revision = DOT11_AUTH_CIPHER_PAIR_LIST_REVISION_1;
+            List->Header.Size = sizeof(Buffer);
+            List->uNumOfEntries = 2;
+            List->uTotalNumOfEntries = 2;
+            List->AuthCipherPairs[0].AuthAlgoId = DOT11_AUTH_ALGO_80211_OPEN;
+            List->AuthCipherPairs[0].CipherAlgoId = DOT11_CIPHER_ALGO_NONE;
+            List->AuthCipherPairs[1].AuthAlgoId = DOT11_AUTH_ALGO_RSNA_PSK;
+            List->AuthCipherPairs[1].CipherAlgoId = DOT11_CIPHER_ALGO_CCMP;
+            return IwlQueryBuffer(Request, Buffer, sizeof(Buffer));
+        }
 
         case OID_DOT11_CURRENT_PACKET_FILTER:
             return IwlQueryUlong(Request, Dev->PacketFilter);
@@ -484,6 +594,38 @@ IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
             NdisAcquireSpinLock(&Dev->Lock);
             Dev->BssCount = 0;
             NdisReleaseSpinLock(&Dev->Lock);
+            break;
+
+        case OID_DOT11_DESIRED_BSS_TYPE:
+        case OID_DOT11_DESIRED_SSID_LIST:
+        case OID_DOT11_DESIRED_BSSID_LIST:
+        case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:
+        case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:
+        case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:
+        {
+            NDIS_STATUS Status = IwlSetDesiredNetwork(Dev, Request->DATA.SET_INFORMATION.Oid, Buffer, Length);
+
+            if (Status != NDIS_STATUS_SUCCESS)
+                return Status;
+            break;
+        }
+
+        case OID_DOT11_PRIVACY_EXEMPTION_LIST:
+            break;
+
+        case OID_DOT11_CONNECT_REQUEST:
+            if (!Dev->RadioOn)
+                return NDIS_STATUS_DOT11_POWER_STATE_INVALID;
+            InterlockedExchange(&Dev->DisconnectQueued, 0);
+            InterlockedExchange(&Dev->ConnectQueued, 1);
+            KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
+            break;
+
+        case OID_DOT11_DISCONNECT_REQUEST:
+            if (Dev->MlmeState == IWL_MLME_IDLE && !Dev->ConnectQueued)
+                return NDIS_STATUS_INVALID_STATE;
+            InterlockedExchange(&Dev->DisconnectQueued, 1);
+            KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
             break;
 
         case OID_GEN_NETWORK_LAYER_ADDRESSES:

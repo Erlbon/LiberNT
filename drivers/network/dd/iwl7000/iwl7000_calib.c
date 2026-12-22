@@ -47,6 +47,18 @@ IwlPut32(PUCHAR Out, ULONG Value)
     Out[3] = (UCHAR)(Value >> 24);
 }
 
+ULONG
+IwlGet16(const UCHAR *In)
+{
+    return In[0] | (In[1] << 8);
+}
+
+ULONG
+IwlGet32(const UCHAR *In)
+{
+    return In[0] | (In[1] << 8) | (In[2] << 16) | ((ULONG)In[3] << 24);
+}
+
 static
 BOOLEAN
 IwlHasCapa(const IWL_FIRMWARE *Fw, ULONG Bit)

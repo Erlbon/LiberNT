@@ -327,3 +327,14 @@ IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update)
         return NDIS_STATUS_SUCCESS;
     return IwlTxEnableQueue(Dev, IWL_BSS_QUEUE, IWL_BSS_FIFO, IWL_AP_STA_ID, IWL_MAX_TID_COUNT);
 }
+
+#define IWL_REMOVE_STA_CMD  0x19
+
+/* iwl_mvm_rm_sta without the queue flush and the DQA queue disable: REMOVE_STA (struct iwl_mvm_rm_sta_cmd, sta_id then 3 reserved bytes) */
+NDIS_STATUS
+IwlRemoveApSta(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[4] = {IWL_AP_STA_ID, 0, 0, 0};
+
+    return IwlSendCommand(Dev, IWL_REMOVE_STA_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+}

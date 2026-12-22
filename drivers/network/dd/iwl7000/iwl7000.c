@@ -268,6 +268,7 @@ IwlMiniportInitializeEx(
     NdisAllocateSpinLock(&Dev->Lock);
     NdisAllocateSpinLock(&Dev->NicLock);
     NdisAllocateSpinLock(&Dev->Tx.BssLock);
+    KeInitializeEvent(&Dev->ScanEvent, SynchronizationEvent, FALSE);    /* the Rx path sets it for any queued MLME frame, thread or not */
 
     /* NDIS wants the registration attributes before any resource is used; the shared memory needs a bus master with a DMA handle (as in dc21x4) */
     RtlZeroMemory(&Registration, sizeof(Registration));

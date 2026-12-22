@@ -280,6 +280,21 @@
 #define IWL_SEQ_TO_QUEUE(S)         (((S) >> 8) & 0x1F)
 #define IWL_SEQ_TO_INDEX(S)         ((S) & 0xFF)
 
+#define IWL_FC_BEACON               0x80        /* frame control byte 0 without the version bits */
+#define IWL_FC_PROBE_RESPONSE       0x50
+#define IWL_FC_ASSOC_REQUEST        0x00
+#define IWL_FC_ASSOC_RESPONSE       0x10
+#define IWL_FC_REASSOC_RESPONSE     0x30
+#define IWL_FC_DISASSOC             0xA0
+#define IWL_FC_AUTH                 0xB0
+#define IWL_FC_DEAUTH               0xC0
+#define IWL_FC_DATA                 0x08
+#define IWL_FC_QOS_DATA             0x88
+#define IWL_HDR_SIZE_NONQOS         24
+#define IWL_PROBE_RESP_IES          36          /* 24-byte header plus timestamp, interval and capability */
+#define IWL_BSS_EXPIRY_100NS        (60 * 10000000ULL)
+#define IWL_NTFY_TIME_EVENT         0x2A
+
 #define IWL_UCODE_ALIVE_NTFY        0x1
 #define IWL_ALIVE_STATUS_ERR        0xDEAD
 #define IWL_ALIVE_STATUS_OK         0xCAFE
@@ -361,6 +376,8 @@ typedef struct _IWL_BSS
     USHORT BeaconPeriod;
     ULONGLONG Timestamp;
     ULONGLONG LastSeen;
+    ULONG DeviceTime;                   /* the device clock when the frame arrived (phy info system_timestamp) */
+    BOOLEAN IsBeacon;                   /* the last frame kept was a beacon (it has a TIM element), not a probe response */
     ULONG IeLength;
     UCHAR Ies[IWL_MAX_BSS_IES];
 } IWL_BSS;
@@ -429,7 +446,32 @@ typedef struct _IWL_DEVICE
     IWL_MLME_RX MlmeRx[IWL_MLME_RX_SLOTS];  /* frames for the connect code, a ring under Lock */
     ULONG MlmeHead;
     ULONG MlmeCount;
+
+    /* The desired network, as nwifi programs it before OID_DOT11_CONNECT_REQUEST (under Lock) */
+    ULONG DesiredSsidLength;            /* 0 = any */
+    UCHAR DesiredSsid[IWL_MAX_SSID_LENGTH];
+    BOOLEAN HaveDesiredBssid;
+    UCHAR DesiredBssid[6];
+    ULONG AuthAlgorithm;                /* DOT11_AUTH_ALGORITHM */
+    ULONG UnicastCipher;                /* DOT11_CIPHER_ALGORITHM */
+    ULONG MulticastCipher;
+
+    /* The connect code (run by the scan thread) */
+    volatile LONG MlmeState;            /* IWL_MLME_IDLE, _CONNECTING, _CONNECTED */
+    volatile LONG ConnectQueued;
+    volatile LONG DisconnectQueued;
+    UCHAR ConnBssid[6];
+    ULONG ConnChannel;
+    BOOLEAN ApStaAdded;
+    ULONG TeUid;                        /* the session protection time event of the connect code, 0 = none */
+    volatile ULONG TeStartUid;          /* unique id of the last time event the firmware reported started */
+    volatile ULONG TeEndUid;            /* ... and ended */
+    volatile ULONGLONG TeStartTime;     /* KeQueryInterruptTime at that start notification */
 } IWL_DEVICE;
+
+#define IWL_MLME_IDLE       0
+#define IWL_MLME_CONNECTING 1
+#define IWL_MLME_CONNECTED  2
 
 /* iwl7000_load.c */
 NDIS_STATUS IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig);
@@ -455,6 +497,8 @@ VOID IwlPhyDbFree(IWL_DEVICE *Dev);
 VOID IwlCalibHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 VOID IwlPut16(PUCHAR Out, ULONG Value);
 VOID IwlPut32(PUCHAR Out, ULONG Value);
+ULONG IwlGet16(const UCHAR *In);
+ULONG IwlGet32(const UCHAR *In);
 ULONG IwlValidChains(ULONG FwChains, ULONG NvmChains);
 ULONG IwlTxAntennaFlag(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 
@@ -469,6 +513,10 @@ BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Le
 NDIS_STATUS IwlStartScanThread(IWL_DEVICE *Dev);
 VOID IwlStopScanThread(IWL_DEVICE *Dev);
 VOID IwlQueueScan(IWL_DEVICE *Dev, const IWL_SCAN_PARAMS *Params);
+
+/* iwl7000_mlme.c */
+VOID IwlMlmeHandleTimeEvent(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
+VOID IwlMlmeProcess(IWL_DEVICE *Dev);
 
 /* iwl7000_nvm.c */
 NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
@@ -485,6 +533,7 @@ ULONG IwlMlmeGetFrame(IWL_DEVICE *Dev, PUCHAR Buffer);
 VOID IwlMlmeFlushFrames(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSetMacContext(IWL_DEVICE *Dev, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc);
 NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update);
+NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);
 NDIS_STATUS IwlAddBinding(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendMacPower(IWL_DEVICE *Dev);
