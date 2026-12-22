@@ -412,6 +412,8 @@ typedef struct _IWL_KEY_REQUEST
     UCHAR Key[16];
 } IWL_KEY_REQUEST;
 
+#define IWL_RX_NBL_CONTEXT_SIZE     (2 * sizeof(PVOID))     /* IWL_RX_NBL_CONTEXT of iwl7000_mlme.c */
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
@@ -483,6 +485,8 @@ typedef struct _IWL_DEVICE
     volatile LONG KeyPending;           /* set by the OID, cleared by the thread when it takes the request */
     NDIS_STATUS KeyStatus;
     KEVENT KeyDone;
+
+    NDIS_HANDLE RxNblPool;              /* the EAPOL frames indicated to nwifi */
 } IWL_DEVICE;
 
 #define IWL_MLME_IDLE       0
@@ -552,6 +556,13 @@ NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN 
 NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
 ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
 NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
+extern const UCHAR IwlEapolSnap[8];
+ULONG IwlEapolDataOffset(const UCHAR *Frame, ULONG Length);
+VOID IwlIndicateEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Header);
+VOID IwlFreeRxNbl(PNET_BUFFER_LIST Nbl);
+ULONG IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header);
+BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
+NDIS_STATUS IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
 NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);
 NDIS_STATUS IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);

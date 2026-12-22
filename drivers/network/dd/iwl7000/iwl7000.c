@@ -141,6 +141,8 @@ VOID
 IwlReleaseDevice(IWL_DEVICE *Dev)
 {
     IwlStopScanThread(Dev);
+    if (Dev->RxNblPool)
+        NdisFreeNetBufferListPool(Dev->RxNblPool);
     IwlInterruptFree(Dev);
     IwlPhyDbFree(Dev);
     IwlRxFree(Dev);
@@ -253,6 +255,7 @@ IwlMiniportInitializeEx(
     NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES Registration;
     NDIS_SG_DMA_DESCRIPTION DmaDescription;
     PVOID Registers = NULL;
+    NET_BUFFER_LIST_POOL_PARAMETERS PoolParameters;
     NDIS_STATUS Status;
     ULONG i;
 
@@ -270,6 +273,17 @@ IwlMiniportInitializeEx(
     NdisAllocateSpinLock(&Dev->Tx.BssLock);
     KeInitializeEvent(&Dev->KeyDone, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Dev->ScanEvent, SynchronizationEvent, FALSE);    /* the Rx path sets it for any queued MLME frame, thread or not */
+    RtlZeroMemory(&PoolParameters, sizeof(PoolParameters));
+    PoolParameters.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    PoolParameters.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    PoolParameters.Header.Size = sizeof(PoolParameters);
+    PoolParameters.ProtocolId = NDIS_PROTOCOL_ID_DEFAULT;
+    PoolParameters.fAllocateNetBuffer = TRUE;
+    PoolParameters.PoolTag = IWL_TAG;
+    PoolParameters.ContextSize = IWL_RX_NBL_CONTEXT_SIZE;
+    Dev->RxNblPool = NdisAllocateNetBufferListPool(MiniportAdapterHandle, &PoolParameters);
+    if (!Dev->RxNblPool)
+        goto Fail;
 
     /* NDIS wants the registration attributes before any resource is used; the shared memory needs a bus master with a DMA handle (as in dc21x4) */
     RtlZeroMemory(&Registration, sizeof(Registration));
@@ -384,12 +398,44 @@ IwlMiniportSendNetBufferLists(
     _In_ NDIS_PORT_NUMBER PortNumber,
     _In_ ULONG SendFlags)
 {
+    IWL_DEVICE *Dev = MiniportAdapterContext;
     PNET_BUFFER_LIST Nbl;
+    PNET_BUFFER Nb;
+    UCHAR Frame[IWL_MLME_FRAME_MAX];
 
     UNREFERENCED_PARAMETER(PortNumber);
 
+    /* until the data path (M6) only nwifi's EAPOL frames go out; they come as 802.11 frames, one buffer per list */
     for (Nbl = NetBufferLists; Nbl; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl))
-        NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_FAILURE;
+    {
+        NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_SUCCESS;
+        for (Nb = NET_BUFFER_LIST_FIRST_NB(Nbl); Nb; Nb = NET_BUFFER_NEXT_NB(Nb))
+        {
+            ULONG Length = NET_BUFFER_DATA_LENGTH(Nb);
+            PMDL Mdl = NET_BUFFER_CURRENT_MDL(Nb);
+            ULONG Offset = NET_BUFFER_CURRENT_MDL_OFFSET(Nb);
+            ULONG Copied = 0;
+
+            if (Length <= sizeof(Frame))
+            {
+                for (; Mdl && Copied < Length; Mdl = Mdl->Next, Offset = 0)
+                {
+                    PUCHAR Va = MmGetSystemAddressForMdlSafe(Mdl, LowPagePriority);
+                    ULONG Chunk = MmGetMdlByteCount(Mdl) - Offset;
+
+                    if (!Va)
+                        break;
+                    if (Chunk > Length - Copied)
+                        Chunk = Length - Copied;
+                    RtlCopyMemory(Frame + Copied, Va + Offset, Chunk);
+                    Copied += Chunk;
+                }
+            }
+            NET_BUFFER_LIST_STATUS(Nbl) = Copied == Length && Length ? IwlTxEapol(Dev, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
+            if (NET_BUFFER_LIST_STATUS(Nbl) != NDIS_STATUS_SUCCESS)
+                break;
+        }
+    }
     NdisMSendNetBufferListsComplete(MiniportAdapterContext, NetBufferLists,
                                     (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) ?
                                     NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
@@ -404,8 +450,15 @@ IwlMiniportReturnNetBufferLists(
     _In_ ULONG ReturnFlags)
 {
     UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(NetBufferLists);
     UNREFERENCED_PARAMETER(ReturnFlags);
+
+    while (NetBufferLists)
+    {
+        PNET_BUFFER_LIST Next = NET_BUFFER_LIST_NEXT_NBL(NetBufferLists);
+
+        IwlFreeRxNbl(NetBufferLists);
+        NetBufferLists = Next;
+    }
 }
 
 static

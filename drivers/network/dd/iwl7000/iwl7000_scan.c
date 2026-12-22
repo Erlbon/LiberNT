@@ -284,7 +284,7 @@ IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Chann
 
 /*
  * The frames the connect code (M5e) waits for: authentication, (re)association response,
- * deauthentication and disassociation, and data frames (EAPOL), when addressed to this station.
+ * deauthentication and disassociation, and EAPOL data frames, when addressed to this station.
  * Everything is kept as received, including the header; a full queue drops the newest frame.
  */
 static
@@ -296,7 +296,7 @@ IwlIsMlmeFrame(const IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength)
     if (FrameLength < IWL_HDR_SIZE_NONQOS || !RtlEqualMemory(Frame + 4, Dev->MacAddress, 6))
         return FALSE;
     return Fc == IWL_FC_AUTH || Fc == IWL_FC_ASSOC_RESPONSE || Fc == IWL_FC_REASSOC_RESPONSE ||
-           Fc == IWL_FC_DISASSOC || Fc == IWL_FC_DEAUTH || Fc == IWL_FC_DATA || Fc == IWL_FC_QOS_DATA;
+           Fc == IWL_FC_DISASSOC || Fc == IWL_FC_DEAUTH || IwlEapolDataOffset(Frame, FrameLength);
 }
 
 static

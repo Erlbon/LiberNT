@@ -376,6 +376,50 @@ IwlBuildMacAssoc(IWL_MAC_ASSOC *Out, const IWL_BSS *Beacon, ULONG Aid)
     return TRUE;
 }
 
+/*
+ * An EAPOL frame from the AP as the air has it: a data or QoS data frame, From-DS only, not
+ * protected, whose LLC/SNAP header is the one of ethertype 0x888E. Returns the length of the MAC
+ * header (24, 26 with the QoS control field), or 0 for any other frame.
+ */
+ULONG
+IwlEapolDataOffset(const UCHAR *Frame, ULONG Length)
+{
+    ULONG Fc = Frame[0] & 0xFC;
+    ULONG Header = IWL_HDR_SIZE_NONQOS + (Fc == IWL_FC_QOS_DATA ? 2 : 0);
+
+    if ((Fc != IWL_FC_DATA && Fc != IWL_FC_QOS_DATA) || (Frame[1] & 0x43) != 0x02 ||
+        Length < Header + sizeof(IwlEapolSnap) || !RtlEqualMemory(Frame + Header, IwlEapolSnap, sizeof(IwlEapolSnap)))
+        return 0;
+    return Header;
+}
+
+/*
+ * The frame as nwifi takes it from the miniport (NwifiTranslateRxFrame): the same frame without the
+ * QoS control field, as a plain data frame. Header is IwlEapolDataOffset of In; Out holds Length bytes at most.
+ * Returns the length of Out.
+ */
+ULONG
+IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header)
+{
+    RtlCopyMemory(Out, In, IWL_HDR_SIZE_NONQOS);
+    Out[0] = IWL_FC_DATA;
+    Out[1] = In[1] & 0x7F;
+    RtlCopyMemory(Out + IWL_HDR_SIZE_NONQOS, In + Header, Length - Header);
+    return Length - Header + IWL_HDR_SIZE_NONQOS;
+}
+
+/*
+ * What the miniport sends before keys exist: nwifi's EAPOL frame, a non-QoS To-DS data frame from
+ * this station to the AP with the EAPOL LLC/SNAP header. Nothing else goes out unprotected.
+ */
+BOOLEAN
+IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid)
+{
+    return Length >= IWL_HDR_SIZE_NONQOS + sizeof(IwlEapolSnap) && Frame[0] == IWL_FC_DATA && Frame[1] == 0x01 &&
+           RtlEqualMemory(Frame + 4, Bssid, 6) && RtlEqualMemory(Frame + 10, Own, 6) &&
+           RtlEqualMemory(Frame + IWL_HDR_SIZE_NONQOS, IwlEapolSnap, sizeof(IwlEapolSnap));
+}
+
 /* ---- the connect thread: needs the NT kernel and the card, built only ---- */
 
 #define IWL_AUTH_TIMEOUT_MS         200
@@ -808,17 +852,89 @@ IwlConnect(IWL_DEVICE *Dev)
     ExFreePoolWithTag(Conn, IWL_TAG);
 }
 
-/* While connected: a deauthentication or disassociation from the AP ends the connection; other frames are dropped (EAPOL arrives here in M5g) */
+/*
+ * An EAPOL frame for nwifi's supplicant: a frame of the right kind (IwlEapolDataOffset) from the
+ * AP goes up as an 802.11 data frame in a net buffer list of its own, which IwlFreeRxNbl frees when
+ * nwifi returns it. The pool is the device's, the buffer and MDL are kept in the list's context.
+ */
+typedef struct _IWL_RX_NBL_CONTEXT
+{
+    PUCHAR Buffer;
+    PMDL Mdl;
+} IWL_RX_NBL_CONTEXT;
+
+VOID
+IwlIndicateEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Header)
+{
+    PUCHAR Buffer = ExAllocatePoolWithTag(NonPagedPool, Length, IWL_TAG);
+    PNET_BUFFER_LIST Nbl;
+    PMDL Mdl;
+    ULONG OutLength;
+
+    if (!Buffer)
+        return;
+    OutLength = IwlBuildEapolRx(Buffer, Frame, Length, Header);
+    Mdl = NdisAllocateMdl(Dev->AdapterHandle, Buffer, OutLength);
+    Nbl = Mdl ? NdisAllocateNetBufferAndNetBufferList(Dev->RxNblPool, sizeof(IWL_RX_NBL_CONTEXT), 0, Mdl, 0, OutLength) : NULL;
+    if (!Nbl)
+    {
+        if (Mdl)
+            NdisFreeMdl(Mdl);
+        ExFreePoolWithTag(Buffer, IWL_TAG);
+        return;
+    }
+    ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Buffer = Buffer;
+    ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Mdl = Mdl;
+    NdisMIndicateReceiveNetBufferLists(Dev->AdapterHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
+}
+
+VOID
+IwlFreeRxNbl(PNET_BUFFER_LIST Nbl)
+{
+    IWL_RX_NBL_CONTEXT Context = *(IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl);
+
+    NdisFreeNetBufferList(Nbl);
+    NdisFreeMdl(Context.Mdl);
+    ExFreePoolWithTag(Context.Buffer, IWL_TAG);
+}
+
+/*
+ * nwifi's EAPOL frame to the AP. It goes straight to the Tx ring from the caller's thread, which is
+ * safe because nwifi sends the handshake frames only between steps of the connect thread; a command
+ * in flight makes IwlTxFrame's register access unsafe, so the frame is refused then (RESOURCES).
+ */
+NDIS_STATUS
+IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
+{
+    if (Dev->MlmeState != IWL_MLME_CONNECTED)
+        return NDIS_STATUS_INVALID_STATE;
+    if (!IwlEapolTxOk(Frame, Length, Dev->MacAddress, Dev->ConnBssid))
+        return NDIS_STATUS_NOT_SUPPORTED;
+    if (Dev->Tx.CmdPending)
+        return NDIS_STATUS_RESOURCES;
+    return IwlTxFrame(Dev, Frame, Length, IWL_AP_STA_ID, Dev->ConnChannel > 14);
+}
+
+/*
+ * While connected, the frames the AP sends the MLME: a deauthentication or disassociation ends the
+ * connection; an EAPOL frame goes up to nwifi.
+ */
 static
 VOID
-IwlCheckPeerLeave(IWL_DEVICE *Dev)
+IwlProcessPeerFrames(IWL_DEVICE *Dev)
 {
     UCHAR Frame[IWL_MLME_FRAME_MAX];
-    ULONG Length, Reason;
+    ULONG Length, Reason, Header;
     DOT11_DISASSOCIATION_PARAMETERS Params;
 
     while ((Length = IwlMlmeGetFrame(Dev, Frame)) != 0)
     {
+        if ((Header = IwlEapolDataOffset(Frame, Length)) != 0)
+        {
+            if (RtlEqualMemory(Frame + 10, Dev->ConnBssid, 6))
+                IwlIndicateEapol(Dev, Frame, Length, Header);
+            continue;
+        }
         if (!IwlParseLeave(Frame, Length, Dev->ConnBssid, &Reason))
             continue;
 
@@ -861,7 +977,7 @@ IwlMlmeProcess(IWL_DEVICE *Dev)
     }
 
     if (Dev->MlmeState == IWL_MLME_CONNECTED)
-        IwlCheckPeerLeave(Dev);
+        IwlProcessPeerFrames(Dev);
 }
 
 /*

@@ -306,7 +306,7 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 #define TXP_TID_TSPEC               51
 #define TXP_PM_FRAME_TIMEOUT        52
 
-static const UCHAR IwlEapolSnap[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
+const UCHAR IwlEapolSnap[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
 
 /*
  * iwl_mvm_set_tx_cmd, iwl_mvm_set_tx_cmd_rate and the buffer layout of iwl_trans_pcie_tx for an
