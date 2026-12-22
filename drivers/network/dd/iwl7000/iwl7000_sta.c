@@ -96,3 +96,37 @@ IwlAddMacContext(IWL_DEVICE *Dev)
 
     return IwlSendCommand(Dev, IWL_MAC_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
 }
+
+#define IWL_MAC_PM_POWER_TABLE      0xA9
+#define IWL_MAC_PM_CMD_SIZE         40
+#define IWL_MAC_PM_FLAGS            4
+#define IWL_MAC_PM_KEEP_ALIVE       6
+#define IWL_MAC_PM_SAVE_ENA         0x0001
+#define IWL_MAC_PM_KEEP_ALIVE_SEC   25
+#define IWL_REPLY_BEACON_FILTERING  0xD2
+#define IWL_BEACON_FILTER_CMD_SIZE  60
+
+/*
+ * iwl_mvm_power_update_mac for an unassociated station (struct iwl_mac_power_cmd_v2): power save
+ * is allowed, power management stays off until association, and the keep-alive is the 25 s
+ * minimum because no DTIM period or beacon interval is known yet.
+ */
+NDIS_STATUS
+IwlSendMacPower(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[IWL_MAC_PM_CMD_SIZE] = {0};
+
+    Cmd[IWL_MAC_PM_FLAGS] = IWL_MAC_PM_SAVE_ENA;
+    Cmd[IWL_MAC_PM_KEEP_ALIVE] = IWL_MAC_PM_KEEP_ALIVE_SEC;
+
+    return IwlSendCommand(Dev, IWL_MAC_PM_POWER_TABLE, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+}
+
+/* iwl_mvm_disable_beacon_filter: an all-zero struct iwl_beacon_filter_cmd */
+NDIS_STATUS
+IwlDisableBeaconFilter(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[IWL_BEACON_FILTER_CMD_SIZE] = {0};
+
+    return IwlSendCommand(Dev, IWL_REPLY_BEACON_FILTERING, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+}

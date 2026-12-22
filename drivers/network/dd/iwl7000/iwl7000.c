@@ -127,6 +127,10 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("MAC context", IwlAddMacContext(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("MAC power", IwlSendMacPower(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("beacon filter off", IwlDisableBeaconFilter(Dev));
 
     return Status;
 }
