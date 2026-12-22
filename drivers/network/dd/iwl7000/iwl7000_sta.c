@@ -11,7 +11,6 @@
 #define IWL_ADD_STA_SUCCESS     0x1
 #define IWL_ADD_STA_STATUS_MASK 0xFF
 #define IWL_STA_AUX_ACTIVITY    4
-#define IWL_AUX_STA_ID          0           /* the first free station id, which is what Linux picks on a fresh firmware */
 
 /*
  * ADD_STA_CMD_API_S_VER_7 is 44 bytes; with API_STA_TYPE the firmware wants the 48-byte version 10,

@@ -216,6 +216,7 @@
  * the slot being (write pointer & 31), as in the Linux driver.
  */
 #define IWL_NUM_OF_QUEUES           31
+#define IWL_AUX_STA_ID              0           /* the first free station id, which is what Linux picks on a fresh firmware */
 #define IWL_NVM_NUM_CHANNELS        39          /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
@@ -316,6 +317,7 @@ typedef struct _IWL_DEVICE
     USHORT Mcc;                         /* country code from the firmware, two ASCII letters */
     USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS];  /* NVM_CHANNEL_* flags in iwl_nvm_channels order */
     volatile LONG InitComplete;         /* INIT_COMPLETE_NOTIF seen */
+    volatile LONG ScanStatus;           /* 0 = running, else the status of SCAN_OFFLOAD_COMPLETE (1 = completed, 2 = aborted) */
     IWL_PHY_DB PhyDb;
 } IWL_DEVICE;
 
@@ -341,6 +343,12 @@ NDIS_STATUS IwlWaitInitComplete(IWL_DEVICE *Dev);
 NDIS_STATUS IwlPhyDbSend(IWL_DEVICE *Dev);
 VOID IwlPhyDbFree(IWL_DEVICE *Dev);
 VOID IwlCalibHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
+VOID IwlPut32(PUCHAR Out, ULONG Value);
+ULONG IwlValidChains(ULONG FwChains, ULONG NvmChains);
+
+/* iwl7000_scan.c */
+NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+VOID IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 
 /* iwl7000_nvm.c */
 NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);

@@ -31,7 +31,6 @@
 #define IWL_PHY_DB_CALIB_CHG_PAPD       4
 #define IWL_PHY_DB_CALIB_CHG_TXP        5
 
-static
 VOID
 IwlPut32(PUCHAR Out, ULONG Value)
 {
@@ -49,7 +48,6 @@ IwlHasCapa(const IWL_FIRMWARE *Fw, ULONG Bit)
 }
 
 /* iwl_mvm_get_valid_tx_ant and iwl_mvm_get_valid_rx_ant: the firmware's chains limited by the NVM's */
-static
 ULONG
 IwlValidChains(ULONG FwChains, ULONG NvmChains)
 {

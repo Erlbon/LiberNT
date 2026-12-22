@@ -151,6 +151,7 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 
     IwlTxHandleResponse(Dev, Packet, Length);
     IwlCalibHandleNotification(Dev, Packet, Length);
+    IwlScanHandleNotification(Dev, Packet, Length);
 
     if (Cmd == IWL_UCODE_ALIVE_NTFY && Group == 0 && Length >= 8 + sizeof(USHORT))
     {
