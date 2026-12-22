@@ -31,6 +31,65 @@
 
 #define ATOM_BUFFER_SIZE 256
 
+static const WCHAR PrivatePropPrefixW[] = L"LiberNT.Dwm.";
+static volatile LONG PropAtomChecked[(0x10000 - MAXINTATOM) / 32];
+static volatile LONG PropAtomPrivate[(0x10000 - MAXINTATOM) / 32];
+
+/* Private properties answer only to their names: a lookup by atom does not see them. The private atoms are
+ * registered once at boot and never freed, so an atom's classification is cached for the process. */
+static BOOLEAN
+IsPrivatePropAtom(ATOM Atom)
+{
+    WCHAR Name[ATOM_BUFFER_SIZE];
+    ULONG Index, Bit;
+
+    if (Atom < MAXINTATOM)
+        return FALSE;
+    Index = (Atom - MAXINTATOM) / 32;
+    Bit = 1u << ((Atom - MAXINTATOM) % 32);
+    if (!(ReadAcquire(&PropAtomChecked[Index]) & Bit))
+    {
+        if (GlobalGetAtomNameW(Atom, Name, _countof(Name)) &&
+            !wcsncmp(Name, PrivatePropPrefixW, _countof(PrivatePropPrefixW) - 1))
+            InterlockedOr(&PropAtomPrivate[Index], (LONG)Bit);
+        InterlockedOr(&PropAtomChecked[Index], (LONG)Bit);
+    }
+    return (ReadAcquire(&PropAtomPrivate[Index]) & Bit) != 0;
+}
+
+#if DBG && !defined(WOW64_I386_RUNTIME)
+static volatile DWORD PropWalkThread;
+static HANDLE PropWalkReached, PropWalkResume;
+
+/* Test hook: park the armed thread before it dereferences the second property entry */
+static VOID
+IntPropertyWalkHook(VOID)
+{
+    if (PropWalkThread == 0 || PropWalkThread != GetCurrentThreadId())
+        return;
+    PropWalkThread = 0;
+    SetEvent(PropWalkReached);
+    WaitForSingleObject(PropWalkResume, INFINITE);
+}
+#endif
+
+BOOL
+WINAPI
+UserTestPropertyWalkHook(DWORD ThreadId, HANDLE Reached, HANDLE Resume)
+{
+#if DBG && !defined(WOW64_I386_RUNTIME)
+    PropWalkReached = Reached;
+    PropWalkResume = Resume;
+    PropWalkThread = ThreadId;
+    return TRUE;
+#else
+    UNREFERENCED_PARAMETER(ThreadId);
+    UNREFERENCED_PARAMETER(Reached);
+    UNREFERENCED_PARAMETER(Resume);
+    return FALSE;
+#endif
+}
+
 /* INTERNAL FUNCTIONS ********************************************************/
 
 static HANDLE
@@ -47,6 +106,10 @@ IntGetPropByFlags(HWND hWnd, ATOM Atom, WORD SystemFlag)
   ListEntry = SharedPtrToUser(pWnd->PropListHead.Flink);
   for (i = 0; i < pWnd->PropListItems; i++ )
   {
+#if DBG && !defined(WOW64_I386_RUNTIME)
+      if (i == 1)
+          IntPropertyWalkHook();
+#endif
       Property = CONTAINING_RECORD(ListEntry, PROPERTY, PropListEntry);
       if (Property->Atom == Atom &&
           (Property->fs & (PROPERTY_FLAG_SYSTEM | PROPERTY_FLAG_PRIVATE)) == SystemFlag)
@@ -380,6 +443,7 @@ HANDLE WINAPI
 GetPropW(HWND hWnd, LPCWSTR lpString)
 {
   ATOM Atom;
+
   if (HIWORD(lpString))
   {
      Atom = GlobalFindAtomW(lpString);
@@ -388,8 +452,9 @@ GetPropW(HWND hWnd, LPCWSTR lpString)
   {
      Atom = LOWORD((DWORD_PTR)lpString);
   }
-  /* The kernel walks the property list under the USER lock. Walking the shared
-   * list here faults when another thread changes it (Roda, 21 Dec 2026). */
+  if (!Atom || (!HIWORD(lpString) && IsPrivatePropAtom(Atom)))
+     return NULL;
+  /* The kernel reads the list under its lock: another thread can remove a property while this one looks */
   return NtUserGetProp(hWnd, Atom);
 }
 

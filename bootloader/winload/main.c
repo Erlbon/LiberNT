@@ -408,6 +408,16 @@ OslLoadCoreImage(
 }
 
 static
+BOOLEAN
+OslUsesFrameBufferVideo(
+    _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    ASSERT(LoaderBlock != NULL);
+
+    return (FrameBufferData != NULL) || (LoaderBlock->FirmwareInformation.FirmwareTypeEfi != 0);
+}
+
+static
 VOID
 OslMain(VOID)
 {
@@ -482,6 +492,8 @@ OslMain(VOID)
 
     OslTrace("OS loader: system root %s, options %s", SystemRoot, Debugger == KdBootWinDbgNet ? "(KDNET)" : Options);
 
+    FwPrepareNetworkAdapters();
+
     if (OslParameters.OsDevice.Ramdisk)
     {
 #if DBG
@@ -491,6 +503,8 @@ OslMain(VOID)
                                    OslGetOption(Options, OSL_DOWNLOAD_ADDRESS_OPTION, Address, sizeof(Address))
                                        ? Address : NULL,
                                    TRUE,
+                                   NULL,
+                                   NULL,
                                    &ImageSize);
         }
 #endif
@@ -579,7 +593,7 @@ OslMain(VOID)
         OslLoadDebugTransport(LoaderBlock, &OsDevice, Directory, TRUE);
 
     if (!Hal ||
-        (FrameBufferData &&
+        (OslUsesFrameBufferVideo(LoaderBlock) &&
          !PeLoadModule(&LoaderBlock->LoadOrderListHead,
                        &OsDevice,
                        Directory,

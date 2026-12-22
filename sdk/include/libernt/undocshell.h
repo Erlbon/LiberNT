@@ -48,15 +48,14 @@ extern "C" {
  * Taskbar interface WM_COPYDATA structures
  * See http://www.geoffchappell.com/studies/windows/shell/shell32/api/shlnot/copydata.htm
  */
-/* Windows sends these 32-bit layouts to Shell_TrayWnd on every architecture, and other shells rely on it */
 typedef struct _NOTIFYICONDATA32W
 {
     DWORD cbSize;
-    UINT32 hWnd;
+    DWORD hWnd;
     UINT uID;
     UINT uFlags;
     UINT uCallbackMessage;
-    UINT32 hIcon;
+    DWORD hIcon;
     WCHAR szTip[128];
     DWORD dwState;
     DWORD dwStateMask;
@@ -69,10 +68,22 @@ typedef struct _NOTIFYICONDATA32W
     WCHAR szInfoTitle[64];
     DWORD dwInfoFlags;
     GUID guidItem;
-    UINT32 hBalloonIcon;
+    DWORD hBalloonIcon;
 } NOTIFYICONDATA32W;
 
 C_ASSERT(sizeof(NOTIFYICONDATA32W) == 0x3BC);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, hIcon) == 0x14);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, szTip) == 0x18);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, szInfoTitle) == 0x324);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, guidItem) == 0x3A8);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, hBalloonIcon) == 0x3B8);
+
+#if defined(_WIN64)
+C_ASSERT(sizeof(NOTIFYICONDATAW) == 0x3D0);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATAW, hIcon) == 0x20);
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATAW, hBalloonIcon) == 0x3C8);
+C_ASSERT(sizeof(NOTIFYICONIDENTIFIER) == 0x28);
+#endif
 
 /* Data structure for Shell_NotifyIcon messages */
 typedef struct _TRAYNOTIFYDATAW
@@ -80,10 +91,59 @@ typedef struct _TRAYNOTIFYDATAW
     DWORD dwSignature;
     DWORD dwMessage;
     NOTIFYICONDATA32W nid;
+    WCHAR szExePath[MAX_PATH];
 } TRAYNOTIFYDATAW, *PTRAYNOTIFYDATAW;
-// Note: One could also introduce TRAYNOTIFYDATAA
+
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATA32W, szInfoTitle) == FIELD_OFFSET(NOTIFYICONDATA32W, szInfo) + 256 * sizeof(WCHAR) + sizeof(UINT));
+C_ASSERT(FIELD_OFFSET(NOTIFYICONDATAW, szInfoTitle) == FIELD_OFFSET(NOTIFYICONDATAW, szInfo) + 256 * sizeof(WCHAR) + sizeof(UINT));
+C_ASSERT(FIELD_OFFSET(TRAYNOTIFYDATAW, nid) == 0x8);
+C_ASSERT(FIELD_OFFSET(TRAYNOTIFYDATAW, szExePath) == 0x3C4);
+C_ASSERT(sizeof(TRAYNOTIFYDATAW) == 0x5CC);
 
 #define NI_NOTIFY_SIG 0x34753423 /* TRAYNOTIFYDATA and TRAYNOTIFYICONGETRECTDATA */
+
+FORCEINLINE VOID
+TrayNotifyDataFromIconData(_Out_ PTRAYNOTIFYDATAW pData, _In_ DWORD dwMessage, _In_ const NOTIFYICONDATAW *pnid)
+{
+    ZeroMemory(pData, sizeof(*pData));
+    pData->dwSignature = NI_NOTIFY_SIG;
+    pData->dwMessage = dwMessage;
+    pData->nid.cbSize = sizeof(pData->nid);
+    pData->nid.hWnd = HandleToUlong(pnid->hWnd);
+    pData->nid.uID = pnid->uID;
+    pData->nid.uFlags = pnid->uFlags;
+    pData->nid.uCallbackMessage = pnid->uCallbackMessage;
+    pData->nid.hIcon = HandleToUlong(pnid->hIcon);
+    CopyMemory(pData->nid.szTip, pnid->szTip, sizeof(pData->nid.szTip));
+    pData->nid.dwState = pnid->dwState;
+    pData->nid.dwStateMask = pnid->dwStateMask;
+    CopyMemory(pData->nid.szInfo, pnid->szInfo, sizeof(pData->nid.szInfo) + sizeof(UINT));
+    CopyMemory(pData->nid.szInfoTitle, pnid->szInfoTitle, sizeof(pData->nid.szInfoTitle));
+    pData->nid.dwInfoFlags = pnid->dwInfoFlags;
+    pData->nid.guidItem = pnid->guidItem;
+    pData->nid.hBalloonIcon = HandleToUlong(pnid->hBalloonIcon);
+}
+
+FORCEINLINE VOID
+TrayNotifyDataToIconData(_In_ const NOTIFYICONDATA32W *pData, _Out_ NOTIFYICONDATAW *pnid)
+{
+    ZeroMemory(pnid, sizeof(*pnid));
+    pnid->cbSize = sizeof(*pnid);
+    pnid->hWnd = (HWND)LongToHandle((LONG)pData->hWnd);
+    pnid->uID = pData->uID;
+    pnid->uFlags = pData->uFlags;
+    pnid->uCallbackMessage = pData->uCallbackMessage;
+    pnid->hIcon = (HICON)LongToHandle((LONG)pData->hIcon);
+    CopyMemory(pnid->szTip, pData->szTip, sizeof(pnid->szTip) - sizeof(WCHAR));
+    pnid->dwState = pData->dwState;
+    pnid->dwStateMask = pData->dwStateMask;
+    CopyMemory(pnid->szInfo, pData->szInfo, sizeof(pnid->szInfo) + sizeof(UINT));
+    pnid->szInfo[_countof(pnid->szInfo) - 1] = 0;
+    CopyMemory(pnid->szInfoTitle, pData->szInfoTitle, sizeof(pnid->szInfoTitle) - sizeof(WCHAR));
+    pnid->dwInfoFlags = pData->dwInfoFlags;
+    pnid->guidItem = pData->guidItem;
+    pnid->hBalloonIcon = (HICON)LongToHandle((LONG)pData->hBalloonIcon);
+}
 
 /* Sent twice by Shell_NotifyIconGetRect: for the position, then the size, as MAKELPARAM; size 0 if not found */
 typedef struct _TRAYNOTIFYICONGETRECTDATA
@@ -108,13 +168,16 @@ C_ASSERT(sizeof(TRAYNOTIFYICONGETRECTDATA) == 0x28);
  * Taskbar WM_COMMAND identifiers
  */
 #define TWM_DOEXITWINDOWS (WM_USER + 342)
+#define TWM_DESKTOPSTATE (WM_USER + 344) /* lParam is 0 when the desktop is raised, 1 when it is not */
 #define TWM_CYCLEFOCUS (WM_USER + 348)
+#define TWM_ISDESKTOPRAISED (WM_USER + 454)
 
 /****************************************************************************
  * ProgMan messages
  */
 #define WM_PROGMAN_OPENSHELLSETTINGS (WM_USER + 22) /* wParam specifies the dialog (and tab page) */
 #define WM_PROGMAN_SAVESTATE         (WM_USER + 77)
+#define WM_PROGMAN_RAISEDESKTOP      (WM_USER + 83) /* wParam is the taskbar to answer, lParam 0 raises and 1 lowers */
 
 /****************************************************************************
  *  IDList Functions

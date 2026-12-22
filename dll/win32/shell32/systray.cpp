@@ -165,10 +165,7 @@ BOOL WINAPI Shell_NotifyIconW(DWORD dwMessage, PNOTIFYICONDATAW pnid)
     }
 
     /* Build the data structure */
-    ZeroMemory(&tnid, sizeof(tnid));
     ZeroMemory(&nid, sizeof(nid));
-    tnid.dwSignature = NI_NOTIFY_SIG;
-    tnid.dwMessage   = dwMessage;
 
     /* Copy only the needed data, everything else is zeroed out */
     CopyMemory(&nid, pnid, cbSize);
@@ -198,21 +195,9 @@ BOOL WINAPI Shell_NotifyIconW(DWORD dwMessage, PNOTIFYICONDATAW pnid)
         nid.szInfoTitle[_countof(nid.szInfoTitle) - 1] = 0;
     }
 
-    tnid.nid.cbSize = sizeof(tnid.nid);
-    tnid.nid.hWnd = HandleToUlong(nid.hWnd);
-    tnid.nid.uID = nid.uID;
-    tnid.nid.uFlags = nid.uFlags;
-    tnid.nid.uCallbackMessage = nid.uCallbackMessage;
-    tnid.nid.hIcon = HandleToUlong(nid.hIcon);
-    CopyMemory(tnid.nid.szTip, nid.szTip, sizeof(tnid.nid.szTip));
-    tnid.nid.dwState = nid.dwState;
-    tnid.nid.dwStateMask = nid.dwStateMask;
-    CopyMemory(tnid.nid.szInfo, nid.szInfo, sizeof(tnid.nid.szInfo));
-    tnid.nid.uTimeout = nid.uTimeout;
-    CopyMemory(tnid.nid.szInfoTitle, nid.szInfoTitle, sizeof(tnid.nid.szInfoTitle));
-    tnid.nid.dwInfoFlags = nid.dwInfoFlags;
-    tnid.nid.guidItem = nid.guidItem;
-    tnid.nid.hBalloonIcon = HandleToUlong(nid.hBalloonIcon);
+    TrayNotifyDataFromIconData(&tnid, dwMessage, &nid);
+    if (dwMessage == NIM_ADD)
+        GetModuleFileNameW(NULL, tnid.szExePath, _countof(tnid.szExePath));
 
     if (dwMessage == NIM_SETFOCUS)
     {

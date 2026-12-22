@@ -1,16 +1,21 @@
 
 list(APPEND SOURCE
+    block.c
     cmd.c
     confirm.c
     ctrlc.c
     date.c
     dir.c
     fc.c
+    fileops.c
+    mode.c
     more.c
+    redirect.c
     script.c
     time.c
     title.c
     tree.c
+    type.c
     where.c
     testlist.c)
 
