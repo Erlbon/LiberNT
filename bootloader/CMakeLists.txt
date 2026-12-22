@@ -107,10 +107,9 @@ if(ARCH STREQUAL "ppc")
     add_asm_files(bootlib_asm ofw/ofwgate.S)
     list(APPEND BOOTLIB_SOURCE
         ${bootlib_asm}
+        ofw/console.c
         ofw/ofw.c
         ofw/platform.c)
-    list(APPEND BOOTGUI_FIRMWARE_SOURCE
-        ofw/console.c)
 else()
     option(UEFI_MIRROR_FIRMWARE_SERIAL
         "Enable UEFI serial output including fallback without COM1 (slow on phantom UARTs)" OFF)
@@ -124,11 +123,11 @@ else()
         net/udplog.c
         net/uefinet_hw.c
         uefi/bootlog.c
+        uefi/console.c
         uefi/platform.c
         uefi/serial.c
         uefi/uefi.c)
     list(APPEND BOOTGUI_FIRMWARE_SOURCE
-        uefi/console.c
         uefi/uefiinput.c
         uefi/uefireboot.c)
 endif()
@@ -195,7 +194,7 @@ add_library(bootgui
     gui/ftglue.c
     gui/guisupp.c)
 target_include_directories(bootgui PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(bootgui setjmp freetype)
+target_link_libraries(bootgui setjmp freetype bootlib)
 add_dependencies(bootgui bugcodes asm xdk)
 
 add_library(bootwim

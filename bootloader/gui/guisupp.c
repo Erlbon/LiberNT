@@ -47,7 +47,7 @@ C_ASSERT(sizeof(GUI_BMP_INFO_HEADER) == 40);
 
 ULONG UiScreenWidth;
 ULONG UiScreenHeight;
-BOOLEAN UiKeepFirmwareScreen;
+BOOLEAN UiStartScreen;
 UiMenuIdleCallback UiMenuIdle;
 const UI_IMAGE* const* UiMenuImages;
 PCSTR const* UiMenuDescriptions;

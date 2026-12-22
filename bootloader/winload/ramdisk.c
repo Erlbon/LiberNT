@@ -9,6 +9,8 @@
 #include <ramdisk.h>
 #include <libwim/wimboot.h>
 #include <ntfsbl.h>
+#include <bmui.h>
+#include <libernt/bootdoor.h>
 
 #define RD_SECTOR_SIZE        512
 #define RD_MAX_SIZE           0xFFFFF000ULL
@@ -23,6 +25,8 @@
 #define RD_READ_CHUNK         0x1000000
 #define RD_PATH_CHARS         260
 #define RD_NAME_CHARS         256
+/* Creating a file takes about as long as reading this much */
+#define RD_WIM_ENTRY_WORK     (128 * 1024)
 
 #define ISO_BLOCK_SIZE        2048
 #define ISO_DESCRIPTOR_BLOCK  16
@@ -74,8 +78,44 @@ static ULONGLONG RdSize;
 static ULONGLONG RdTotalBytes;
 static ULONGLONG RdCopiedBytes;
 static ULONG RdPercent;
+static PULONG RdScreen;
+static ULONG RdScreenWidth, RdScreenHeight;
+static BOOTDOOR RdDoor;
 static PCSTR RdSkipRootName;
 static const UCHAR RdWimMagic[] = {'M', 'S', 'W', 'I', 'M', 0, 0, 0};
+
+static
+VOID
+RdOpenDoor(VOID)
+{
+    ULONG Depth;
+
+    VidFbGetDisplaySize(&RdScreenWidth, &RdScreenHeight, &Depth);
+    if (RdScreenWidth == 0 || RdScreenHeight == 0)
+        return;
+
+    BootDoorLayoutScreen(&RdDoor, RdScreenWidth, RdScreenHeight);
+    if (RdDoor.Left >= 0)
+        RdScreen = FwAllocatePages((SIZE_T)RdScreenWidth * RdScreenHeight * sizeof(ULONG));
+}
+
+static
+VOID
+RdLightDoor(
+    _In_ ULONG Light)
+{
+    LONG Row;
+
+    for (Row = 0; Row < RdDoor.Height; Row++)
+    {
+        BootDoorRow(&RdDoor,
+                    Row,
+                    Light,
+                    Light * 255 / BOOTDOOR_LIGHT_MAX,
+                    &RdScreen[(SIZE_T)(RdDoor.Top + Row) * RdScreenWidth + RdDoor.Left]);
+    }
+    VidFbPresent(RdScreen, RdDoor.Left, RdDoor.Top, RdDoor.Width, RdDoor.Height);
+}
 
 static
 VOID
@@ -92,7 +132,10 @@ RdAdvance(
     if (Percent / 10 != RdPercent / 10)
         OslTrace("RAM disk: %lu%% of %I64u MB", Percent, RdTotalBytes >> 20);
     RdPercent = Percent;
-    FwPrint(L"\rLoading files... %lu%%", Percent);
+    if (RdScreen)
+        RdLightDoor(Percent * (BOOTDOOR_LOADED / 100));
+    else
+        FwPrint(L"\rLoading files... %lu%%", Percent);
 }
 
 static
@@ -666,6 +709,7 @@ RdWimCreate(
         OslTrace("RAM disk: %s could not be created (0x%lx)", Entry->Path, Build->Status);
         return 1;
     }
+    RdAdvance(RD_WIM_ENTRY_WORK);
     return 0;
 }
 
@@ -835,7 +879,7 @@ RdBuildWimVolume(
         goto Done;
     }
 
-    RdTotalBytes = max(File->Size + Payload, 1);
+    RdTotalBytes = max(File->Size + Payload + (ULONGLONG)Build.Entries * RD_WIM_ENTRY_WORK, 1);
     RdCopiedBytes = 0;
     RdPercent = 0;
     Build.Image = &Image;
@@ -895,6 +939,7 @@ OslBuildRamdisk(
     RtlZeroMemory(&File, sizeof(File));
     Parent.Ramdisk = FALSE;
     RdTotalBytes = MAXULONGLONG;
+    RdOpenDoor();
 
     for (Leaf = Path, i = 0; Path[i] != UNICODE_NULL; i++)
     {
@@ -976,7 +1021,10 @@ OslBuildRamdisk(
         File.Size = FileSize;
     }
 
-    FwPrint(L"\r                      \r");
+    if (RdScreen)
+        FwFreePages(RdScreen, (SIZE_T)RdScreenWidth * RdScreenHeight * sizeof(ULONG));
+    else
+        FwPrint(L"\r                      \r");
     OslTrace("RAM disk: %s, %I64u MB", Success ? "built" : "failed", RdSize >> 20);
 
     if (File.Memory)

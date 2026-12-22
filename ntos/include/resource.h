@@ -19,4 +19,3 @@
 #define IDB_SHUTDOWN_MSG 3
 #define IDB_LOGO_DEFAULT 5
 #define IDB_COPYRIGHT    22
-#define IDB_GOP_LOGO     23

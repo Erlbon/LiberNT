@@ -151,7 +151,7 @@ extern const UIVTBL FbGuiVtbl;
 
 extern ULONG UiScreenWidth;
 extern ULONG UiScreenHeight;
-extern BOOLEAN UiKeepFirmwareScreen;
+extern BOOLEAN UiStartScreen;
 extern UiMenuIdleCallback UiMenuIdle;
 extern const UI_IMAGE* const* UiMenuImages;
 extern PCSTR const* UiMenuDescriptions;
@@ -220,6 +220,9 @@ GuiInitialize(VOID);
 
 VOID
 GuiShowFirmwareLogo(VOID);
+
+VOID
+GuiShowStartScreen(VOID);
 
 BOOLEAN
 UiDisplayMenu(
