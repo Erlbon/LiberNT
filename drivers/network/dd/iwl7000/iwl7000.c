@@ -152,6 +152,43 @@ IwlReleaseDevice(IWL_DEVICE *Dev)
 }
 
 /*
+ * The gate for the stay-loaded mode: the DWORD EnableAdapter in the device's driver key
+ * (HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\NNNN).
+ * Absent or 0 is the probe boot, 1 keeps the driver loaded.
+ */
+static
+BOOLEAN
+IwlReadEnableAdapter(IWL_DEVICE *Dev)
+{
+    NDIS_CONFIGURATION_OBJECT Object;
+    NDIS_HANDLE Configuration;
+    PNDIS_CONFIGURATION_PARAMETER Parameter;
+    NDIS_STRING Keyword;
+    NDIS_STATUS Status;
+    BOOLEAN Enabled = FALSE;
+
+    Object.Header.Type = NDIS_OBJECT_TYPE_CONFIGURATION_OBJECT;
+    Object.Header.Revision = NDIS_CONFIGURATION_OBJECT_REVISION_1;
+    Object.Header.Size = NDIS_SIZEOF_CONFIGURATION_OBJECT_REVISION_1;
+    Object.NdisHandle = Dev->AdapterHandle;
+    Object.Flags = 0;
+    if (NdisOpenConfigurationEx(&Object, &Configuration) != NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("IWL7000: cannot open the configuration key, EnableAdapter 0\n");
+        return FALSE;
+    }
+
+    NdisInitUnicodeString(&Keyword, L"EnableAdapter");
+    NdisReadConfiguration(&Status, &Parameter, Configuration, &Keyword, NdisParameterInteger);
+    if (Status == NDIS_STATUS_SUCCESS)
+        Enabled = Parameter->ParameterData.IntegerData == 1;
+    NdisCloseConfiguration(Configuration);
+
+    DPRINT1("IWL7000: EnableAdapter %u (%s)\n", Enabled, Enabled ? "stay loaded" : "probe boot");
+    return Enabled;
+}
+
+/*
  * The INIT run, then the REGULAR run. A probe boot then scans once and stops the card; a stay-loaded
  * boot leaves the card running if both runs succeeded.
  */
@@ -206,6 +243,7 @@ IwlMiniportInitializeEx(
     NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES Registration;
     NDIS_SG_DMA_DESCRIPTION DmaDescription;
     PVOID Registers = NULL;
+    NDIS_STATUS Status;
     ULONG i;
 
     UNREFERENCED_PARAMETER(MiniportDriverContext);
@@ -273,7 +311,22 @@ IwlMiniportInitializeEx(
     Dev->HwRev = READ_REGISTER_ULONG((PULONG)((PUCHAR)Registers + IWL_CSR_HW_REV));
     DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
             Dev->HwRev, IWL_CSR_HW_REV_TYPE(Dev->HwRev), IWL_CSR_HW_REV_STEP(Dev->HwRev));
-    IwlBringUp(Dev);
+    Dev->StayLoaded = IwlReadEnableAdapter(Dev);
+    Status = IwlBringUp(Dev);
+    if (Dev->StayLoaded && Status == NDIS_STATUS_SUCCESS)
+    {
+        Status = IwlSetGeneralAttributes(Dev);
+        if (Status == NDIS_STATUS_SUCCESS)
+            Status = IwlStartScanThread(Dev);
+        if (Status == NDIS_STATUS_SUCCESS)
+        {
+            DPRINT1("IWL7000: adapter ready, the driver stays loaded\n");
+            return NDIS_STATUS_SUCCESS;
+        }
+
+        DPRINT1("IWL7000: cannot finish the adapter setup 0x%08lx\n", Status);
+        IwlStopDevice(Dev);
+    }
 
 Fail:
     IwlReleaseDevice(Dev);
@@ -287,8 +340,25 @@ IwlMiniportHaltEx(
     _In_ NDIS_HANDLE MiniportAdapterContext,
     _In_ NDIS_HALT_ACTION HaltAction)
 {
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+
     UNREFERENCED_PARAMETER(HaltAction);
+
+    IwlStopScanThread(Dev);
+    IwlStopDevice(Dev);
+    IwlReleaseDevice(Dev);
+}
+
+static
+VOID
+NTAPI
+IwlMiniportShutdownEx(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ NDIS_SHUTDOWN_ACTION ShutdownAction)
+{
+    UNREFERENCED_PARAMETER(ShutdownAction);
+
+    IwlStopDevice(MiniportAdapterContext);
 }
 
 static
@@ -381,6 +451,7 @@ DriverEntry(
     Characteristics.MinorDriverVersion = 0;
     Characteristics.InitializeHandlerEx = IwlMiniportInitializeEx;
     Characteristics.HaltHandlerEx = IwlMiniportHaltEx;
+    Characteristics.ShutdownHandlerEx = IwlMiniportShutdownEx;
     Characteristics.UnloadHandler = IwlMiniportUnload;
     Characteristics.PauseHandler = IwlMiniportPauseEx;
     Characteristics.RestartHandler = IwlMiniportRestartEx;
