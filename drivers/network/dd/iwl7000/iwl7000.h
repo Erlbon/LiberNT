@@ -232,7 +232,9 @@
 #define IWL_SCD_QUEUE_CFG_SIZE      12
 #define IWL_SCD_FRAME_LIMIT         64          /* IWL_FRAME_LIMIT */
 #define IWL_TX_CMD                  0x1C
-#define IWL_TX_CMD_HEADER_SIZE      4           /* struct iwl_cmd_header */
+#define IWL_LQ_CMD                  0x4E
+#define IWL_LQ_CMD_SIZE             88          /* struct iwl_lq_cmd */
+#define IWL_TX_CMD_HEADER_SIZE     4           /* struct iwl_cmd_header */
 #define IWL_TX_PARAMS_SIZE          56          /* struct iwl_tx_cmd_v6_params */
 #define IWL_TX_FRAME_OFFSET         (IWL_TX_CMD_HEADER_SIZE + IWL_TX_PARAMS_SIZE)
 #define IWL_CCMP_HEADER_LENGTH      8
@@ -511,6 +513,7 @@ typedef struct _IWL_DEVICE
     NDIS_HANDLE RxNblPool;              /* the data frames indicated to nwifi */
     volatile LONG RxOutstanding;        /* indicated lists nwifi has not returned yet: halt waits for 0 */
     volatile LONG RxData[IWL_RX_DATA_KINDS];    /* data frames by IwlBuildDataRx verdict; [IWL_RX_DATA_OK] = indicated */
+    volatile LONG LqValid;              /* the link quality command is in: data frames use the firmware rate table */
     volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware: clear data is refused */
     BOOLEAN ConnSecure;                 /* the connection is WPA2-PSK: data waits for the pairwise key */
     UCHAR PtkKey[16];                   /* the pairwise key and its last packet number, under Tx.BssLock; wiped when the connection ends */
@@ -573,7 +576,7 @@ NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxEnableQueue(IWL_DEVICE *Dev, ULONG Queue, ULONG Fifo, ULONG StaId, ULONG Tid);
-NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect);
+NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect, BOOLEAN StaRate);
 VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
@@ -584,6 +587,9 @@ NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN 
 NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
 ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
 NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
+ULONG IwlLegacyRateMask(const UCHAR *Ies, ULONG Length, BOOLEAN Is5Ghz);
+ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, ULONG ValidAnt);
+ULONG IwlValidTxAnt(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 extern const UCHAR IwlEapolSnap[8];
 ULONG IwlEapolDataOffset(const UCHAR *Frame, ULONG Length);
 VOID IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status);
@@ -593,7 +599,7 @@ ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status,
 BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
 NDIS_STATUS IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
 BOOLEAN IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
-BOOLEAN IwlDataTxProtect(const UCHAR *Frame, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect);
+BOOLEAN IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect);
 NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);
 NDIS_STATUS IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);

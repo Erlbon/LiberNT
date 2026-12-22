@@ -73,11 +73,17 @@ IwlValidChains(ULONG FwChains, ULONG NvmChains)
     return NvmChains ? FwChains & NvmChains : FwChains;
 }
 
-/* The first valid Tx antenna, as the antenna field of rate_n_flags (Linux alternates it per frame) */
+ULONG
+IwlValidTxAnt(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+{
+    return IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
+}
+
+/* The first valid Tx antenna, as the antenna field of rate_n_flags */
 ULONG
 IwlTxAntennaFlag(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 {
-    ULONG TxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
+    ULONG TxAnt = IwlValidTxAnt(Dev, Fw);
 
     return (TxAnt & (ULONG)-(LONG)TxAnt) << RATE_MCS_ANT_POS;
 }

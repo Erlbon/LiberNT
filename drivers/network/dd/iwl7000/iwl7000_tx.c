@@ -282,6 +282,7 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 }
 
 #define TX_CMD_FLG_ACK              0x0008
+#define TX_CMD_FLG_STA_RATE         0x0010
 #define TX_CMD_FLG_BT_PRIO_POS      11
 #define TX_CMD_LIFE_TIME_INFINITE   0xFFFFFFFF
 #define IWL_RTS_DEFAULT_RETRY_LIMIT 60
@@ -321,7 +322,7 @@ const UCHAR IwlEapolSnap[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
  */
 ULONG
 IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULONG RateNFlags, BOOLEAN Band24,
-                const IWL_TX_CRYPTO *Crypto)
+                const IWL_TX_CRYPTO *Crypto, BOOLEAN StaRate)
 {
     PUCHAR Params = Slot + IWL_TX_CMD_HEADER_SIZE;
     BOOLEAN Mgmt = (Frame[0] & 0x0C) == 0x00;
@@ -342,6 +343,8 @@ IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULON
 
     if (!(Frame[4] & 1))
         Flags |= TX_CMD_FLG_ACK;
+    if (StaRate && Data)
+        Flags |= TX_CMD_FLG_STA_RATE;
 
     if (Mgmt)
     {
@@ -361,7 +364,7 @@ IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULON
     IwlPut16(Params + TXP_LEN, Length + (Crypto ? IWL_CCMP_HEADER_LENGTH : 0));
     IwlPut16(Params + TXP_OFFLOAD_ASSIST, (HeaderLength / 2) << TX_CMD_OFFLD_MH_SIZE);
     IwlPut32(Params + TXP_FLAGS, Flags);
-    IwlPut32(Params + TXP_RATE_N_FLAGS, RateNFlags);
+    IwlPut32(Params + TXP_RATE_N_FLAGS, Flags & TX_CMD_FLG_STA_RATE ? 0 : RateNFlags);
     Params[TXP_STA_ID] = StaId;
     IwlPut32(Params + TXP_LIFE_TIME, TX_CMD_LIFE_TIME_INFINITE);
     Params[TXP_RTS_RETRY_LIMIT] = IWL_RTS_DEFAULT_RETRY_LIMIT;
@@ -425,9 +428,10 @@ IwlNextCrypto(IWL_DEVICE *Dev, IWL_TX_CRYPTO *Crypto)
  * for frames the firmware's rate table does not cover). The queue must have been enabled with
  * IwlTxEnableQueue after the station was added. The frame is copied: the caller keeps its buffer.
  * Protect: a data frame the firmware encrypts with the pairwise key (INVALID_STATE without one).
+ * StaRate: a data frame sent at the rates of the link quality table (IwlBuildLqCmd) instead of the lowest.
  */
 NDIS_STATUS
-IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect)
+IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect, BOOLEAN StaRate)
 {
     IWL_TX *Tx = &Dev->Tx;
     IWL_TX_CRYPTO Crypto;
@@ -458,7 +462,7 @@ IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLE
     {
         Status = NDIS_STATUS_INVALID_STATE;
     }
-    else if (!(Total = IwlBuildTxFrame(Buffer, Frame, Length, StaId, Rate, !Is5Ghz, Protect ? IwlNextCrypto(Dev, &Crypto) : NULL)))
+    else if (!(Total = IwlBuildTxFrame(Buffer, Frame, Length, StaId, Rate, !Is5Ghz, Protect ? IwlNextCrypto(Dev, &Crypto) : NULL, StaRate)))
     {
         Status = NDIS_STATUS_INVALID_DATA;
     }
