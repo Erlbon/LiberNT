@@ -1,0 +1,391 @@
+/*
+ * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     NDIS general attributes and OID handling for scan-only Native 802.11 (ExtSTA) operation,
+ *              shaped like the rtw8852bs miniport
+ * COPYRIGHT:   Copyright 2026 Erlbon
+ */
+
+#include "iwl7000.h"
+
+#define IWL_ADDRESS_LENGTH      6
+#define IWL_MTU_SIZE            1500
+#define IWL_MAX_80211_FRAME     2346
+#define IWL_LINK_SPEED_BPS      54000000ULL
+
+static NDIS_OID IwlSupportedOids[] =
+{
+    OID_GEN_SUPPORTED_LIST,
+    OID_GEN_HARDWARE_STATUS,
+    OID_GEN_MEDIA_SUPPORTED,
+    OID_GEN_MEDIA_IN_USE,
+    OID_GEN_MAXIMUM_FRAME_SIZE,
+    OID_GEN_MAXIMUM_TOTAL_SIZE,
+    OID_GEN_TRANSMIT_BLOCK_SIZE,
+    OID_GEN_RECEIVE_BLOCK_SIZE,
+    OID_GEN_TRANSMIT_BUFFER_SPACE,
+    OID_GEN_RECEIVE_BUFFER_SPACE,
+    OID_GEN_VENDOR_ID,
+    OID_GEN_VENDOR_DESCRIPTION,
+    OID_GEN_VENDOR_DRIVER_VERSION,
+    OID_GEN_DRIVER_VERSION,
+    OID_GEN_PHYSICAL_MEDIUM,
+    OID_GEN_CURRENT_PACKET_FILTER,
+    OID_GEN_CURRENT_LOOKAHEAD,
+    OID_GEN_MAXIMUM_LOOKAHEAD,
+    OID_GEN_LINK_SPEED,
+    OID_GEN_MEDIA_CONNECT_STATUS,
+    OID_GEN_MAXIMUM_SEND_PACKETS,
+    OID_GEN_MAC_OPTIONS,
+    OID_GEN_XMIT_OK,
+    OID_GEN_RCV_OK,
+    OID_GEN_XMIT_ERROR,
+    OID_GEN_RCV_ERROR,
+    OID_GEN_RCV_NO_BUFFER,
+    OID_DOT11_MPDU_MAX_LENGTH,
+    OID_DOT11_OPERATION_MODE_CAPABILITY,
+    OID_DOT11_CURRENT_OPERATION_MODE,
+    OID_DOT11_CURRENT_PACKET_FILTER,
+    OID_DOT11_CURRENT_PHY_TYPE,
+    OID_DOT11_SUPPORTED_PHY_TYPES,
+    OID_DOT11_EXTSTA_CAPABILITY,
+    OID_DOT11_MULTI_DOMAIN_CAPABILITY_IMPLEMENTED,
+    OID_DOT11_NIC_POWER_STATE,
+    OID_DOT11_HARDWARE_PHY_STATE,
+    OID_DOT11_MAC_ADDRESS,
+    OID_DOT11_PERMANENT_ADDRESS,
+    OID_DOT11_CURRENT_ADDRESS,
+    OID_DOT11_OPERATIONAL_RATE_SET,
+    OID_DOT11_RTS_THRESHOLD,
+    OID_DOT11_FRAGMENTATION_THRESHOLD,
+};
+
+NDIS_STATUS
+IwlSetGeneralAttributes(IWL_DEVICE *Dev)
+{
+    NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES General;
+
+    RtlZeroMemory(&General, sizeof(General));
+    General.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
+    General.Header.Revision = NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_1;
+    General.Header.Size = sizeof(General);
+    General.MediaType = NdisMediumNative802_11;
+    General.PhysicalMediumType = NdisPhysicalMediumNative802_11;
+    General.MtuSize = IWL_MTU_SIZE;
+    General.MaxXmitLinkSpeed = IWL_LINK_SPEED_BPS;
+    General.MaxRcvLinkSpeed = IWL_LINK_SPEED_BPS;
+    General.XmitLinkSpeed = NDIS_LINK_SPEED_UNKNOWN;
+    General.RcvLinkSpeed = NDIS_LINK_SPEED_UNKNOWN;
+    General.MediaConnectState = MediaConnectStateDisconnected;
+    General.MediaDuplexState = MediaDuplexStateFull;
+    General.LookaheadSize = IWL_MAX_80211_FRAME;
+    General.MacOptions = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
+                         NDIS_MAC_OPTION_NO_LOOPBACK;
+    General.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
+                                     NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST;
+    General.MaxMulticastListSize = 32;
+    General.MacAddressLength = IWL_ADDRESS_LENGTH;
+    RtlCopyMemory(General.PermanentMacAddress, Dev->MacAddress, IWL_ADDRESS_LENGTH);
+    RtlCopyMemory(General.CurrentMacAddress, Dev->MacAddress, IWL_ADDRESS_LENGTH);
+    General.AccessType = NET_IF_ACCESS_BROADCAST;
+    General.DirectionType = NET_IF_DIRECTION_SENDRECEIVE;
+    General.ConnectionType = NET_IF_CONNECTION_DEDICATED;
+    General.IfType = IF_TYPE_IEEE80211;
+    General.IfConnectorPresent = TRUE;
+    General.SupportedOidList = IwlSupportedOids;
+    General.SupportedOidListLength = sizeof(IwlSupportedOids);
+
+    return NdisMSetMiniportAttributes(Dev->AdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&General);
+}
+
+static
+NDIS_STATUS
+IwlQueryBuffer(PNDIS_OID_REQUEST Request, const VOID *Data, ULONG Length)
+{
+    if (Request->DATA.QUERY_INFORMATION.InformationBufferLength < Length)
+    {
+        Request->DATA.QUERY_INFORMATION.BytesNeeded = Length;
+        return NDIS_STATUS_BUFFER_TOO_SHORT;
+    }
+
+    RtlCopyMemory(Request->DATA.QUERY_INFORMATION.InformationBuffer, Data, Length);
+    Request->DATA.QUERY_INFORMATION.BytesWritten = Length;
+    return NDIS_STATUS_SUCCESS;
+}
+
+static
+NDIS_STATUS
+IwlQueryUlong(PNDIS_OID_REQUEST Request, ULONG Value)
+{
+    return IwlQueryBuffer(Request, &Value, sizeof(Value));
+}
+
+static
+NDIS_STATUS
+IwlOidQueryDot11(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
+{
+    switch (Request->DATA.QUERY_INFORMATION.Oid)
+    {
+        case OID_DOT11_MPDU_MAX_LENGTH:
+            return IwlQueryUlong(Request, IWL_MAX_80211_FRAME);
+
+        case OID_DOT11_OPERATION_MODE_CAPABILITY:
+        {
+            DOT11_OPERATION_MODE_CAPABILITY Capability;
+
+            RtlZeroMemory(&Capability, sizeof(Capability));
+            Capability.uMajorVersion = 2;
+            Capability.uNumOfTXBuffers = 1;
+            Capability.uNumOfRXBuffers = 1;
+            Capability.uOpModeCapability = DOT11_OPERATION_MODE_EXTENSIBLE_STATION;
+            return IwlQueryBuffer(Request, &Capability, sizeof(Capability));
+        }
+
+        case OID_DOT11_CURRENT_OPERATION_MODE:
+        {
+            DOT11_CURRENT_OPERATION_MODE Mode;
+
+            RtlZeroMemory(&Mode, sizeof(Mode));
+            Mode.uCurrentOpMode = DOT11_OPERATION_MODE_EXTENSIBLE_STATION;
+            return IwlQueryBuffer(Request, &Mode, sizeof(Mode));
+        }
+
+        case OID_DOT11_CURRENT_PHY_TYPE:
+            return IwlQueryUlong(Request, dot11_phy_type_erp);
+
+        case OID_DOT11_SUPPORTED_PHY_TYPES:
+        {
+            /* the payload is DOT11_SUPPORTED_PHY_TYPES, which has no NDIS header (as nwifi reads it) */
+            ULONG Buffer[4];
+            PDOT11_SUPPORTED_PHY_TYPES Types = (PDOT11_SUPPORTED_PHY_TYPES)Buffer;
+
+            Types->uNumOfEntries = 2;
+            Types->uTotalNumOfEntries = 2;
+            Types->dot11PHYType[0] = dot11_phy_type_erp;
+            Types->dot11PHYType[1] = dot11_phy_type_ofdm;
+            return IwlQueryBuffer(Request, Buffer, sizeof(Buffer));
+        }
+
+        case OID_DOT11_EXTSTA_CAPABILITY:
+        {
+            DOT11_EXTSTA_CAPABILITY Capability;
+
+            RtlZeroMemory(&Capability, sizeof(Capability));
+            Capability.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+            Capability.Header.Revision = DOT11_EXTSTA_CAPABILITY_REVISION_1;
+            Capability.Header.Size = sizeof(Capability);
+            Capability.uScanSSIDListSize = 1;
+            Capability.uDesiredBSSIDListSize = 1;
+            Capability.uDesiredSSIDListSize = 1;
+            return IwlQueryBuffer(Request, &Capability, sizeof(Capability));
+        }
+
+        case OID_DOT11_MULTI_DOMAIN_CAPABILITY_IMPLEMENTED:
+            return IwlQueryUlong(Request, FALSE);
+
+        case OID_DOT11_CURRENT_PACKET_FILTER:
+            return IwlQueryUlong(Request, Dev->PacketFilter);
+
+        case OID_DOT11_RTS_THRESHOLD:
+            return IwlQueryUlong(Request, 2347);
+
+        case OID_DOT11_FRAGMENTATION_THRESHOLD:
+            return IwlQueryUlong(Request, 2346);
+
+        case OID_DOT11_NIC_POWER_STATE:
+        case OID_DOT11_HARDWARE_PHY_STATE:
+        {
+            BOOLEAN On = Dev->RadioOn;
+            return IwlQueryBuffer(Request, &On, sizeof(On));
+        }
+
+        case OID_DOT11_MAC_ADDRESS:
+        case OID_DOT11_CURRENT_ADDRESS:
+        case OID_DOT11_PERMANENT_ADDRESS:
+            return IwlQueryBuffer(Request, Dev->MacAddress, IWL_ADDRESS_LENGTH);
+
+        case OID_DOT11_OPERATIONAL_RATE_SET:
+        {
+            static const UCHAR Rates[] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+            DOT11_RATE_SET RateSet;
+
+            RtlZeroMemory(&RateSet, sizeof(RateSet));
+            RateSet.uRateSetLength = sizeof(Rates);
+            RtlCopyMemory(RateSet.ucRateSet, Rates, sizeof(Rates));
+            return IwlQueryBuffer(Request, &RateSet, sizeof(RateSet));
+        }
+
+        default:
+            return NDIS_STATUS_NOT_SUPPORTED;
+    }
+}
+
+static
+NDIS_STATUS
+IwlOidQuery(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
+{
+    switch (Request->DATA.QUERY_INFORMATION.Oid)
+    {
+        case OID_GEN_SUPPORTED_LIST:
+            return IwlQueryBuffer(Request, IwlSupportedOids, sizeof(IwlSupportedOids));
+
+        case OID_GEN_HARDWARE_STATUS:
+            return IwlQueryUlong(Request, NdisHardwareStatusReady);
+
+        case OID_GEN_MEDIA_SUPPORTED:
+        case OID_GEN_MEDIA_IN_USE:
+            return IwlQueryUlong(Request, NdisMediumNative802_11);
+
+        case OID_GEN_PHYSICAL_MEDIUM:
+            return IwlQueryUlong(Request, NdisPhysicalMediumNative802_11);
+
+        case OID_GEN_MAXIMUM_FRAME_SIZE:
+            return IwlQueryUlong(Request, IWL_MTU_SIZE);
+
+        case OID_GEN_MAXIMUM_TOTAL_SIZE:
+        case OID_GEN_TRANSMIT_BLOCK_SIZE:
+        case OID_GEN_RECEIVE_BLOCK_SIZE:
+        case OID_GEN_CURRENT_LOOKAHEAD:
+        case OID_GEN_MAXIMUM_LOOKAHEAD:
+            return IwlQueryUlong(Request, IWL_MAX_80211_FRAME);
+
+        case OID_GEN_TRANSMIT_BUFFER_SPACE:
+        case OID_GEN_RECEIVE_BUFFER_SPACE:
+            return IwlQueryUlong(Request, IWL_MAX_80211_FRAME);
+
+        case OID_GEN_VENDOR_ID:
+            return IwlQueryUlong(Request, (Dev->MacAddress[0] << 16) | (Dev->MacAddress[1] << 8) | Dev->MacAddress[2]);
+
+        case OID_GEN_VENDOR_DESCRIPTION:
+        {
+            static const CHAR Description[] = "Intel Wireless 7265 (iwl7000)";
+            return IwlQueryBuffer(Request, Description, sizeof(Description));
+        }
+
+        case OID_GEN_VENDOR_DRIVER_VERSION:
+            return IwlQueryUlong(Request, 0x00010000);
+
+        case OID_GEN_DRIVER_VERSION:
+        {
+            USHORT Version = (6 << 8) | 20;
+            return IwlQueryBuffer(Request, &Version, sizeof(Version));
+        }
+
+        case OID_GEN_CURRENT_PACKET_FILTER:
+            return IwlQueryUlong(Request, Dev->PacketFilter);
+
+        case OID_GEN_LINK_SPEED:
+            return IwlQueryUlong(Request, 0);
+
+        case OID_GEN_MEDIA_CONNECT_STATUS:
+            return IwlQueryUlong(Request, NdisMediaStateDisconnected);
+
+        case OID_GEN_MAXIMUM_SEND_PACKETS:
+            return IwlQueryUlong(Request, 1);
+
+        case OID_GEN_MAC_OPTIONS:
+            return IwlQueryUlong(Request, NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
+                                          NDIS_MAC_OPTION_NO_LOOPBACK);
+
+        case OID_GEN_XMIT_OK:
+        case OID_GEN_RCV_OK:
+        case OID_GEN_XMIT_ERROR:
+        case OID_GEN_RCV_ERROR:
+        case OID_GEN_RCV_NO_BUFFER:
+            return IwlQueryUlong(Request, 0);
+
+        default:
+            return IwlOidQueryDot11(Dev, Request);
+    }
+}
+
+static
+NDIS_STATUS
+IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
+{
+    PVOID Buffer = Request->DATA.SET_INFORMATION.InformationBuffer;
+    ULONG Length = Request->DATA.SET_INFORMATION.InformationBufferLength;
+
+    switch (Request->DATA.SET_INFORMATION.Oid)
+    {
+        case OID_GEN_CURRENT_PACKET_FILTER:
+        case OID_DOT11_CURRENT_PACKET_FILTER:
+            if (Length < sizeof(ULONG))
+            {
+                Request->DATA.SET_INFORMATION.BytesNeeded = sizeof(ULONG);
+                return NDIS_STATUS_INVALID_LENGTH;
+            }
+            Dev->PacketFilter = *(PULONG)Buffer;
+            break;
+
+        case OID_GEN_CURRENT_LOOKAHEAD:
+            if (Length < sizeof(ULONG))
+            {
+                Request->DATA.SET_INFORMATION.BytesNeeded = sizeof(ULONG);
+                return NDIS_STATUS_INVALID_LENGTH;
+            }
+            break;
+
+        case OID_DOT11_CURRENT_OPERATION_MODE:
+            if (Length < sizeof(DOT11_CURRENT_OPERATION_MODE))
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (((PDOT11_CURRENT_OPERATION_MODE)Buffer)->uCurrentOpMode != DOT11_OPERATION_MODE_EXTENSIBLE_STATION)
+                return NDIS_STATUS_INVALID_DATA;
+            break;
+
+        case OID_DOT11_NIC_POWER_STATE:
+            if (Length < sizeof(BOOLEAN))
+                return NDIS_STATUS_INVALID_LENGTH;
+            Dev->RadioOn = *(PBOOLEAN)Buffer;
+            break;
+
+        case OID_DOT11_CURRENT_PHY_TYPE:
+            if (Length < sizeof(ULONG))
+                return NDIS_STATUS_INVALID_LENGTH;
+            break;
+
+        case OID_GEN_NETWORK_LAYER_ADDRESSES:
+        case OID_PNP_SET_POWER:
+        case OID_PNP_ADD_WAKE_UP_PATTERN:
+        case OID_PNP_REMOVE_WAKE_UP_PATTERN:
+            break;
+
+        default:
+            return NDIS_STATUS_NOT_SUPPORTED;
+    }
+
+    Request->DATA.SET_INFORMATION.BytesRead = Length;
+    return NDIS_STATUS_SUCCESS;
+}
+
+NDIS_STATUS
+NTAPI
+IwlMiniportOidRequest(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PNDIS_OID_REQUEST OidRequest)
+{
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+
+    switch (OidRequest->RequestType)
+    {
+        case NdisRequestQueryInformation:
+        case NdisRequestQueryStatistics:
+            return IwlOidQuery(Dev, OidRequest);
+
+        case NdisRequestSetInformation:
+            return IwlOidSet(Dev, OidRequest);
+
+        default:
+            return NDIS_STATUS_NOT_SUPPORTED;
+    }
+}
+
+VOID
+NTAPI
+IwlMiniportCancelOidRequest(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PVOID RequestId)
+{
+    UNREFERENCED_PARAMETER(MiniportAdapterContext);
+    UNREFERENCED_PARAMETER(RequestId);
+}

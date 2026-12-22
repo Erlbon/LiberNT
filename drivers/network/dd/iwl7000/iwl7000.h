@@ -11,6 +11,7 @@
 
 #include <ntddk.h>
 #include <ndis.h>
+#include <windot11.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -310,6 +311,8 @@ typedef struct _IWL_DEVICE
     IWL_FIRMWARE *Fw;                   /* the parsed firmware file, valid while FwRaw is */
     PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
     BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
+    BOOLEAN RadioOn;                    /* OID_DOT11_NIC_POWER_STATE as set by the OS; not yet applied to the card */
+    ULONG PacketFilter;                 /* the OS's packet filter; data frames are not received yet */
     ULONG IntMask;
     volatile LONG PendingInta;
     volatile LONG FhTxDone;
@@ -351,6 +354,11 @@ VOID IwlPhyDbFree(IWL_DEVICE *Dev);
 VOID IwlCalibHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 VOID IwlPut32(PUCHAR Out, ULONG Value);
 ULONG IwlValidChains(ULONG FwChains, ULONG NvmChains);
+
+/* iwl7000_oid.c */
+NDIS_STATUS IwlSetGeneralAttributes(IWL_DEVICE *Dev);
+NDIS_STATUS NTAPI IwlMiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDIS_OID_REQUEST OidRequest);
+VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId);
 
 /* iwl7000_scan.c */
 NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);

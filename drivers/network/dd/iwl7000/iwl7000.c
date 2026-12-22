@@ -288,18 +288,6 @@ IwlMiniportHaltEx(
 }
 
 static
-NDIS_STATUS
-NTAPI
-IwlMiniportOidRequest(
-    _In_ NDIS_HANDLE MiniportAdapterContext,
-    _In_ PNDIS_OID_REQUEST OidRequest)
-{
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(OidRequest);
-    return NDIS_STATUS_NOT_SUPPORTED;
-}
-
-static
 VOID
 NTAPI
 IwlMiniportSendNetBufferLists(
@@ -393,6 +381,7 @@ DriverEntry(
     Characteristics.PauseHandler = IwlMiniportPauseEx;
     Characteristics.RestartHandler = IwlMiniportRestartEx;
     Characteristics.OidRequestHandler = IwlMiniportOidRequest;
+    Characteristics.CancelOidRequestHandler = IwlMiniportCancelOidRequest;
     Characteristics.SendNetBufferListsHandler = IwlMiniportSendNetBufferLists;
     Characteristics.ReturnNetBufferListsHandler = IwlMiniportReturnNetBufferLists;
 
