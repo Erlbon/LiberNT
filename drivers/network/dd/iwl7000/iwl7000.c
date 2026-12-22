@@ -142,7 +142,10 @@ IwlReleaseDevice(IWL_DEVICE *Dev)
         ExFreePoolWithTag(Dev->Fw, IWL_TAG);
     if (Dev->FwRaw)
         ExFreePoolWithTag(Dev->FwRaw, IWL_TAG);
-    NdisMUnmapIoSpace(Dev->AdapterHandle, (PVOID)Dev->Registers, Dev->RegistersLength);
+    if (Dev->Registers)
+        NdisMUnmapIoSpace(Dev->AdapterHandle, (PVOID)Dev->Registers, Dev->RegistersLength);
+    if (Dev->DmaHandle)
+        NdisMDeregisterScatterGatherDma(Dev->DmaHandle);
     ExFreePoolWithTag(Dev, IWL_TAG);
 }
 
@@ -198,12 +201,46 @@ IwlMiniportInitializeEx(
 {
     PNDIS_RESOURCE_LIST Resources = InitParameters->AllocatedResources;
     IWL_DEVICE *Dev;
+    NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES Registration;
+    NDIS_SG_DMA_DESCRIPTION DmaDescription;
     PVOID Registers = NULL;
-    ULONG Length = 0;
-    ULONG Revision;
     ULONG i;
 
     UNREFERENCED_PARAMETER(MiniportDriverContext);
+
+    Dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Dev), IWL_TAG);
+    if (!Dev)
+        return NDIS_STATUS_RESOURCES;
+
+    RtlZeroMemory(Dev, sizeof(*Dev));
+    Dev->AdapterHandle = MiniportAdapterHandle;
+
+    /* NDIS wants the registration attributes before any resource is used; the shared memory needs a bus master with a DMA handle (as in dc21x4) */
+    RtlZeroMemory(&Registration, sizeof(Registration));
+    Registration.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES;
+    Registration.Header.Revision = NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
+    Registration.Header.Size = NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
+    Registration.MiniportAdapterContext = Dev;
+    Registration.AttributeFlags = NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE | NDIS_MINIPORT_ATTRIBUTES_BUS_MASTER;
+    Registration.InterfaceType = NdisInterfacePci;
+    if (NdisMSetMiniportAttributes(MiniportAdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&Registration) !=
+        NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("IWL7000: cannot set the registration attributes\n");
+        goto Fail;
+    }
+
+    RtlZeroMemory(&DmaDescription, sizeof(DmaDescription));
+    DmaDescription.Header.Type = NDIS_OBJECT_TYPE_SG_DMA_DESCRIPTION;
+    DmaDescription.Header.Revision = NDIS_SG_DMA_DESCRIPTION_REVISION_1;
+    DmaDescription.Header.Size = NDIS_SIZEOF_SG_DMA_DESCRIPTION_REVISION_1;
+    DmaDescription.MaximumPhysicalMapping = PAGE_SIZE;
+    if (NdisMRegisterScatterGatherDma(MiniportAdapterHandle, &DmaDescription, &Dev->DmaHandle) != NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("IWL7000: cannot register DMA\n");
+        Dev->DmaHandle = NULL;
+        goto Fail;
+    }
 
     for (i = 0; Resources && i < Resources->Count; i++)
     {
@@ -212,12 +249,12 @@ IwlMiniportInitializeEx(
         if (Descriptor->Type != CmResourceTypeMemory)
             continue;
 
-        Length = Descriptor->u.Memory.Length;
-        if (NdisMMapIoSpace(&Registers, MiniportAdapterHandle, Descriptor->u.Memory.Start, Length) !=
+        Dev->RegistersLength = Descriptor->u.Memory.Length;
+        if (NdisMMapIoSpace(&Registers, MiniportAdapterHandle, Descriptor->u.Memory.Start, Dev->RegistersLength) !=
             NDIS_STATUS_SUCCESS)
         {
             DPRINT1("IWL7000: cannot map BAR0\n");
-            return NDIS_STATUS_RESOURCES;
+            goto Fail;
         }
         break;
     }
@@ -225,27 +262,16 @@ IwlMiniportInitializeEx(
     if (!Registers)
     {
         DPRINT1("IWL7000: no memory resource assigned\n");
-        return NDIS_STATUS_ADAPTER_NOT_FOUND;
+        goto Fail;
     }
 
-    Revision = READ_REGISTER_ULONG((PULONG)((PUCHAR)Registers + IWL_CSR_HW_REV));
-    DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
-            Revision, IWL_CSR_HW_REV_TYPE(Revision), IWL_CSR_HW_REV_STEP(Revision));
-
-    Dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Dev), IWL_TAG);
-    if (!Dev)
-    {
-        NdisMUnmapIoSpace(MiniportAdapterHandle, Registers, Length);
-        return NDIS_STATUS_RESOURCES;
-    }
-
-    RtlZeroMemory(Dev, sizeof(*Dev));
-    Dev->AdapterHandle = MiniportAdapterHandle;
     Dev->Registers = Registers;
-    Dev->RegistersLength = Length;
-    Dev->HwRev = Revision;
+    Dev->HwRev = READ_REGISTER_ULONG((PULONG)((PUCHAR)Registers + IWL_CSR_HW_REV));
+    DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
+            Dev->HwRev, IWL_CSR_HW_REV_TYPE(Dev->HwRev), IWL_CSR_HW_REV_STEP(Dev->HwRev));
     IwlBringUp(Dev);
 
+Fail:
     IwlReleaseDevice(Dev);
     return NDIS_STATUS_ADAPTER_NOT_FOUND;
 }

@@ -303,6 +303,7 @@ typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
     NDIS_HANDLE InterruptHandle;
+    NDIS_HANDLE DmaHandle;
     volatile UCHAR *Registers;
     ULONG RegistersLength;
     ULONG HwRev;
