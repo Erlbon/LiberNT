@@ -165,6 +165,34 @@ IwlLoadGivenUcode(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image)
 }
 
 /*
+ * _iwl_trans_pcie_stop_device: the DMA queues stay allocated for the next start. The wait for the
+ * Tx and Rx DMA channels to go idle is not ported; the bus-master disable in IwlApmStop covers it.
+ */
+VOID
+IwlStopDevice(IWL_DEVICE *Dev)
+{
+    ULONG Chan;
+
+    IwlDisableInterrupts(Dev);
+
+    IwlWritePrph(Dev, IWL_SCD_TXFACT, 0);
+    if (IwlGrabNicAccess(Dev))
+    {
+        for (Chan = 0; Chan < IWL_FH_TCSR_CHNL_NUM; Chan++)
+            IwlWrite32(Dev, IWL_FH_TCSR_CHNL_TX_CONFIG_REG(Chan), 0);
+        IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+        IwlReleaseNicAccess(Dev);
+    }
+
+    IwlWritePrph(Dev, IWL_APMG_CLK_DIS_REG, IWL_APMG_CLK_VAL_DMA_CLK_RQT);
+    NdisStallExecution(5);
+
+    IwlClearBit(Dev, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    IwlApmStop(Dev);
+    IwlDisableInterrupts(Dev);
+}
+
+/*
  * iwl_trans_pcie_start_fw (gen1, family < 8000) followed by iwl_mvm_load_ucode_wait_alive's wait.
  * The caller has registered the interrupt (IwlInterruptInit). RF-kill is not consulted: Linux
  * ignores it for the INIT image, which is the first one this driver runs. The ALIVE

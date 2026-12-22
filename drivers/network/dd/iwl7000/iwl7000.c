@@ -62,7 +62,7 @@ IwlReadFirmwareFile(_Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
     return STATUS_SUCCESS;
 }
 
-/* Milestone 2 bring-up probe: run the INIT image to ALIVE, then tear down. Init still fails on purpose. */
+/* Bring-up probe: INIT image to ALIVE and the NVM read, then the REGULAR image to ALIVE, then tear down. Init still fails on purpose. */
 static
 VOID
 IwlProbeFirmware(IWL_DEVICE *Dev)
@@ -91,8 +91,20 @@ IwlProbeFirmware(IWL_DEVICE *Dev)
         Status = IwlStartFirmware(Dev, &Fw->Images[IwlUcodeInit], Fw->PhyConfig);
         DPRINT1("IWL7000: INIT image ucode 0x%08lx: status 0x%08lx\n", Fw->UcodeVersion, Status);
 
-        IwlDisableInterrupts(Dev);
-        IwlApmStop(Dev);
+        if (Status == NDIS_STATUS_SUCCESS)
+        {
+            Status = IwlReadMacAddress(Dev);
+            DPRINT1("IWL7000: NVM MAC address status 0x%08lx, %02x:%02x:%02x:%02x:%02x:%02x\n", Status,
+                    Dev->MacAddress[0], Dev->MacAddress[1], Dev->MacAddress[2],
+                    Dev->MacAddress[3], Dev->MacAddress[4], Dev->MacAddress[5]);
+        }
+        IwlStopDevice(Dev);
+
+        /* The INIT image only reads the NVM and calibrates (not ported yet); the REGULAR image follows */
+        Status = IwlStartFirmware(Dev, &Fw->Images[IwlUcodeRegular], Fw->PhyConfig);
+        DPRINT1("IWL7000: REGULAR image: status 0x%08lx\n", Status);
+
+        IwlStopDevice(Dev);
         IwlRxFree(Dev);
         IwlTxFree(Dev);
         IwlInterruptFree(Dev);

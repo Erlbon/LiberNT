@@ -105,6 +105,7 @@
 
 /* Peripheral registers (iwl-prph.h) */
 #define IWL_APMG_CLK_EN_REG         0x3004
+#define IWL_APMG_CLK_DIS_REG        0x3008
 #define IWL_APMG_PS_CTRL_REG        0x300c
 #define IWL_APMG_PCIDEV_STT_REG     0x3010
 #define IWL_APMG_RTC_INT_STT_REG    0x301c
@@ -285,10 +286,12 @@ typedef struct _IWL_DEVICE
     volatile LONG AliveStatus;          /* 0 = none yet, else the status word of the ALIVE notification */
     IWL_RX Rx;
     IWL_TX Tx;
+    UCHAR MacAddress[6];
 } IWL_DEVICE;
 
 /* iwl7000_load.c */
 NDIS_STATUS IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig);
+VOID IwlStopDevice(IWL_DEVICE *Dev);
 
 /* iwl7000_rx.c */
 NDIS_STATUS IwlRxInit(IWL_DEVICE *Dev);
@@ -298,6 +301,9 @@ VOID IwlInterruptFree(IWL_DEVICE *Dev);
 VOID IwlEnableInterrupts(IWL_DEVICE *Dev);
 VOID IwlEnableFwLoadInt(IWL_DEVICE *Dev);
 VOID IwlDisableInterrupts(IWL_DEVICE *Dev);
+
+/* iwl7000_nvm.c */
+NDIS_STATUS IwlReadMacAddress(IWL_DEVICE *Dev);
 
 /* iwl7000_tx.c */
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
