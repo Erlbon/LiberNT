@@ -1017,6 +1017,157 @@ PortQueryDeviceProperty(
 }
 
 
+/*
+ * The Identify data and the log pages of an NVMe disk, which health tools ask
+ * for. Only these two read-only commands are built here, so a caller cannot
+ * send a command of its own choice.
+ */
+static
+NTSTATUS
+PortQueryProtocolProperty(
+    _In_ PPDO_DEVICE_EXTENSION PdoExtension,
+    _Inout_ PIRP Irp,
+    _In_ PSTORAGE_PROPERTY_QUERY Query,
+    _In_ ULONG InputLength,
+    _In_ ULONG OutputLength)
+{
+    const ULONG DataOffset = FIELD_OFFSET(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
+    PSTORAGE_PROTOCOL_DATA_DESCRIPTOR Descriptor;
+    STORAGE_PROTOCOL_SPECIFIC_DATA Request;
+    PSTORAGE_PROTOCOL_COMMAND Protocol;
+    IO_STATUS_BLOCK IoStatusBlock;
+    SCSI_REQUEST_BLOCK Srb;
+    PULONG Command;
+    KEVENT Event;
+    PIRP SrbIrp;
+    NTSTATUS Status;
+
+    if (PortStorageBusType(PdoExtension->FdoExtension) != BusTypeNvme)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    if (Query->QueryType == PropertyExistsQuery)
+        return STATUS_SUCCESS;
+
+    if (Query->QueryType != PropertyStandardQuery)
+        return STATUS_INVALID_PARAMETER;
+
+    if (InputLength < FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) + sizeof(Request))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    RtlCopyMemory(&Request, Query->AdditionalParameters, sizeof(Request));
+    if ((Request.ProtocolType != ProtocolTypeNvme) ||
+        (Request.ProtocolDataOffset < sizeof(Request)) ||
+        (Request.ProtocolDataLength == 0) ||
+        (Request.ProtocolDataLength > PAGE_SIZE))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if ((OutputLength < sizeof(*Descriptor)) ||
+        (Request.ProtocolDataOffset > OutputLength - DataOffset) ||
+        (Request.ProtocolDataLength > OutputLength - DataOffset - Request.ProtocolDataOffset))
+    {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    /* The command is in the first page and its data in the second */
+    Protocol = ExAllocatePoolWithTag(NonPagedPool, 2 * PAGE_SIZE, TAG_INQUIRY_DATA);
+    if (Protocol == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlZeroMemory(Protocol, 2 * PAGE_SIZE);
+    Protocol->Version = STORAGE_PROTOCOL_STRUCTURE_VERSION;
+    Protocol->Length = sizeof(*Protocol);
+    Protocol->ProtocolType = ProtocolTypeNvme;
+    Protocol->CommandLength = STORAGE_PROTOCOL_COMMAND_LENGTH_NVME;
+    Protocol->DataFromDeviceTransferLength = PAGE_SIZE;
+    Protocol->DataFromDeviceBufferOffset = PAGE_SIZE;
+    Protocol->TimeOutValue = 10;
+    Protocol->CommandSpecific = STORAGE_PROTOCOL_SPECIFIC_NVME_ADMIN_COMMAND;
+
+    Command = (PULONG)Protocol->Command;
+    switch (Request.DataType)
+    {
+        case NVMeDataTypeIdentify:
+            Command[0] = 0x06;
+            Command[1] = Request.ProtocolDataRequestSubValue;
+            Command[10] = Request.ProtocolDataRequestValue;
+            break;
+
+        case NVMeDataTypeLogPage:
+            Protocol->DataFromDeviceTransferLength = ALIGN_UP_BY(Request.ProtocolDataLength, sizeof(ULONG));
+            Command[0] = 0x02;
+            Command[1] = 0xFFFFFFFF;
+            if (Request.ProtocolDataRequestValue == 0x02)
+            {
+                /* The health log is 512 bytes, and callers put a namespace where other logs have an offset */
+                Protocol->DataFromDeviceTransferLength = min(Protocol->DataFromDeviceTransferLength, 512);
+            }
+            else
+            {
+                Command[12] = Request.ProtocolDataRequestSubValue;
+                Command[13] = Request.ProtocolDataRequestSubValue2;
+            }
+            Command[10] = (Request.ProtocolDataRequestValue & 0xFF) |
+                          ((Protocol->DataFromDeviceTransferLength / sizeof(ULONG) - 1) << 16);
+            break;
+
+        default:
+            ExFreePoolWithTag(Protocol, TAG_INQUIRY_DATA);
+            return STATUS_NOT_SUPPORTED;
+    }
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    SrbIrp = IoBuildDeviceIoControlRequest(IOCTL_SCSI_EXECUTE_IN,
+                                           PdoExtension->Device,
+                                           NULL,
+                                           0,
+                                           Protocol,
+                                           2 * PAGE_SIZE,
+                                           TRUE,
+                                           &Event,
+                                           &IoStatusBlock);
+    if (SrbIrp == NULL)
+    {
+        ExFreePoolWithTag(Protocol, TAG_INQUIRY_DATA);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(&Srb, sizeof(Srb));
+    Srb.Length = sizeof(Srb);
+    Srb.Function = SRB_FUNCTION_PROTOCOL_COMMAND;
+    Srb.SrbFlags = SRB_FLAGS_DATA_IN | SRB_FLAGS_NO_QUEUE_FREEZE;
+    Srb.TimeOutValue = Protocol->TimeOutValue;
+    Srb.DataBuffer = Protocol;
+    Srb.DataTransferLength = 2 * PAGE_SIZE;
+    IoGetNextIrpStackLocation(SrbIrp)->Parameters.Scsi.Srb = &Srb;
+
+    Status = IoCallDriver(PdoExtension->Device, SrbIrp);
+    if (Status == STATUS_PENDING)
+    {
+        KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        Status = IoStatusBlock.Status;
+    }
+
+    if (NT_SUCCESS(Status))
+    {
+        Descriptor = Irp->AssociatedIrp.SystemBuffer;
+        RtlZeroMemory(Descriptor, DataOffset + Request.ProtocolDataOffset);
+        Descriptor->Version = sizeof(*Descriptor);
+        Descriptor->Size = sizeof(*Descriptor);
+        Descriptor->ProtocolSpecificData = Request;
+        Descriptor->ProtocolSpecificData.FixedProtocolReturnData = Protocol->FixedProtocolReturnData;
+        RtlCopyMemory((PUCHAR)&Descriptor->ProtocolSpecificData + Request.ProtocolDataOffset,
+                      (PUCHAR)Protocol + PAGE_SIZE,
+                      Request.ProtocolDataLength);
+        Irp->IoStatus.Information = DataOffset + Request.ProtocolDataOffset + Request.ProtocolDataLength;
+    }
+
+    ExFreePoolWithTag(Protocol, TAG_INQUIRY_DATA);
+    return Status;
+}
+
+
 static
 ULONG
 PortMaximumPhysicalPages(
@@ -1136,6 +1287,15 @@ PortDispatchDeviceControl(
                                                       Irp,
                                                       Query,
                                                       Stack->Parameters.DeviceIoControl.OutputBufferLength);
+                }
+                else if ((Query->PropertyId == StorageAdapterProtocolSpecificProperty) ||
+                         (Query->PropertyId == StorageDeviceProtocolSpecificProperty))
+                {
+                    Status = PortQueryProtocolProperty(PdoDeviceExtension,
+                                                       Irp,
+                                                       Query,
+                                                       Stack->Parameters.DeviceIoControl.InputBufferLength,
+                                                       Stack->Parameters.DeviceIoControl.OutputBufferLength);
                 }
                 else
                 {

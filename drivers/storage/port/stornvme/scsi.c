@@ -548,6 +548,7 @@ NvmeKelvinToCelsius(_In_ USHORT Kelvin)
     return Kelvin > 273 ? (UCHAR)(Kelvin - 273) : 0;
 }
 
+static
 VOID
 NvmeCompleteLogSenseSrb(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PSCSI_REQUEST_BLOCK Srb, _In_ USHORT NvmeStatus)
 {
@@ -603,6 +604,7 @@ NvmeCompleteLogSenseSrb(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PSCSI_REQUEST_B
     NvmeCompleteSrb(Device, Srb, SRB_STATUS_SUCCESS);
 }
 
+static
 VOID
 NvmeCompleteFeatureSrb(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PSCSI_REQUEST_BLOCK Srb, _In_ USHORT NvmeStatus)
 {
@@ -616,6 +618,89 @@ NvmeCompleteFeatureSrb(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PSCSI_REQUEST_BL
     if (SrbExtension != NULL && SrbExtension->FeatureIsWce)
         Device->WriteCacheEnabled = SrbExtension->FeatureValue != 0;
     NvmeCompleteSrb(Device, Srb, SRB_STATUS_SUCCESS);
+}
+
+/* Storport sends the Identify and Get Log Page queries of applications this way; nothing else is accepted. */
+static
+VOID
+NvmeHandleProtocolCommand(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PSCSI_REQUEST_BLOCK Srb)
+{
+    PSTORAGE_PROTOCOL_COMMAND Protocol = (PSTORAGE_PROTOCOL_COMMAND)Srb->DataBuffer;
+    PNVME_NAMESPACE Namespace = NvmeGetNamespace(Device, Srb);
+    STOR_PHYSICAL_ADDRESS Physical;
+    NVME_COMMAND Command;
+    NVME_LOCK Lock;
+    ULONG Length;
+    ULONG Slot;
+    UCHAR Opcode;
+
+    if (Namespace == NULL)
+    {
+        NvmeCompleteSrb(Device, Srb, SRB_STATUS_NO_DEVICE);
+        return;
+    }
+    if (Protocol == NULL || Srb->DataTransferLength != 2 * PAGE_SIZE ||
+        Protocol->Version != STORAGE_PROTOCOL_STRUCTURE_VERSION ||
+        Protocol->ProtocolType != ProtocolTypeNvme ||
+        Protocol->CommandLength != sizeof(Command) ||
+        Protocol->DataFromDeviceBufferOffset != PAGE_SIZE ||
+        Protocol->DataFromDeviceTransferLength > PAGE_SIZE)
+    {
+        NvmeCompleteSrb(Device, Srb, SRB_STATUS_INVALID_REQUEST);
+        return;
+    }
+
+    RtlCopyMemory(&Command, Protocol->Command, sizeof(Command));
+    Opcode = (UCHAR)Command.CDW0;
+    if ((Opcode != NVME_ADMIN_IDENTIFY && Opcode != NVME_ADMIN_GET_LOG_PAGE) ||
+        (Opcode == NVME_ADMIN_IDENTIFY && Device->IdentifyCnsLimited && Command.CDW10 > NVME_CNS_CONTROLLER))
+    {
+        NvmeCompleteSrb(Device, Srb, SRB_STATUS_INVALID_REQUEST);
+        return;
+    }
+    if (Opcode == NVME_ADMIN_IDENTIFY && Command.CDW10 == NVME_CNS_NAMESPACE && Command.NSID == 0)
+        Command.NSID = Namespace->Nsid;
+
+    /* The data has a page of its own, so one PRP entry describes it. */
+    Physical = StorPortGetPhysicalAddress(Device, Srb, (PUCHAR)Protocol + PAGE_SIZE, &Length);
+    if (Length < PAGE_SIZE || (Physical.QuadPart & (PAGE_SIZE - 1)) != 0)
+    {
+        NvmeCompleteSrb(Device, Srb, SRB_STATUS_ERROR);
+        return;
+    }
+    NVME_COMMAND_SET_OPCODE(&Command, Opcode, 0);
+    Command.PRP1 = (ULONGLONG)Physical.QuadPart;
+    Command.PRP2 = 0;
+
+    NvmeAcquireLock(Device, 0, &Lock);
+    Slot = NvmeAdminSubmitLocked(Device, &Command, NVME_SLOT_SRB_PROTOCOL, Srb);
+    NvmeReleaseLock(Device, &Lock);
+    if (Slot == MAXULONG)
+        NvmeCompleteSrb(Device, Srb, SRB_STATUS_BUSY);
+}
+
+VOID
+NvmeCompleteAdminSrb(_In_ PNVME_DEVICE_EXTENSION Device, _In_ PNVME_COMPLETED_SRB Completed)
+{
+    PSTORAGE_PROTOCOL_COMMAND Protocol;
+
+    switch (Completed->SlotType)
+    {
+        case NVME_SLOT_SRB_LOG:
+            NvmeCompleteLogSenseSrb(Device, Completed->Srb, Completed->Status);
+            break;
+
+        case NVME_SLOT_SRB_PROTOCOL:
+            Protocol = (PSTORAGE_PROTOCOL_COMMAND)Completed->Srb->DataBuffer;
+            Protocol->ErrorCode = Completed->Status;
+            Protocol->FixedProtocolReturnData = Completed->Dw0;
+            NvmeCompleteSrb(Device, Completed->Srb, Completed->Status == 0 ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR);
+            break;
+
+        default:
+            NvmeCompleteFeatureSrb(Device, Completed->Srb, Completed->Status);
+            break;
+    }
 }
 
 static
@@ -940,6 +1025,11 @@ NvmeHwStartIo(_In_ PVOID DeviceExtension, _In_ PSCSI_REQUEST_BLOCK Srb)
                 return TRUE;
             }
             NvmeCompleteSrb(Device, Srb, SRB_STATUS_SUCCESS);
+            return TRUE;
+        }
+        if (Srb->Function == SRB_FUNCTION_PROTOCOL_COMMAND)
+        {
+            NvmeHandleProtocolCommand(Device, Srb);
             return TRUE;
         }
         NvmeCompleteSrb(Device, Srb, SRB_STATUS_INVALID_REQUEST);

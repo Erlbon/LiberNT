@@ -429,12 +429,7 @@ NvmeServiceQueuesAtInterrupt(_In_ PNVME_DEVICE_EXTENSION Device)
         Handled |= Device->AdminReady && NvmeQueueHasWork(&Device->AdminQueue);
         Collected = NvmeProcessAdminCompletionsLocked(Device, Batch, NVME_COMPLETION_BATCH);
         for (Index = 0; Index < Collected; Index++)
-        {
-            if (Batch[Index].SlotType == NVME_SLOT_SRB_LOG)
-                NvmeCompleteLogSenseSrb(Device, Batch[Index].Srb, Batch[Index].Status);
-            else
-                NvmeCompleteFeatureSrb(Device, Batch[Index].Srb, Batch[Index].Status);
-        }
+            NvmeCompleteAdminSrb(Device, &Batch[Index]);
     } while (Collected == NVME_COMPLETION_BATCH);
 
     for (Queue = 0; Queue < Device->IoQueueCount; Queue++)
