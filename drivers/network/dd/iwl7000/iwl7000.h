@@ -300,6 +300,18 @@ typedef struct _IWL_PHY_DB
     IWL_PHY_DB_ENTRY Txp[IWL_PHY_DB_TXP_GROUPS];
 } IWL_PHY_DB;
 
+#define IWL_MAX_SSID_LENGTH 32
+#define IWL_SCAN_MAX_SSIDS  4
+
+/* What one scan looks for: the SSIDs to probe (length 0 = wildcard) and whether to stay passive */
+typedef struct _IWL_SCAN_PARAMS
+{
+    ULONG NumSsids;
+    ULONG SsidLength[IWL_SCAN_MAX_SSIDS];
+    UCHAR Ssid[IWL_SCAN_MAX_SSIDS][IWL_MAX_SSID_LENGTH];
+    BOOLEAN Passive;
+} IWL_SCAN_PARAMS;
+
 #define IWL_MAX_BSS         48
 #define IWL_MAX_BSS_IES     768
 
@@ -334,6 +346,7 @@ typedef struct _IWL_DEVICE
     KEVENT ScanEvent;                   /* wakes ScanThread */
     PKTHREAD ScanThread;
     volatile LONG ScanQueued;
+    IWL_SCAN_PARAMS ScanParams;         /* the queued request, under Lock */
     volatile BOOLEAN StopScanThread;
     BOOLEAN RadioOn;                   /* OID_DOT11_NIC_POWER_STATE as set by the OS; not yet applied to the card */
     ULONG PacketFilter;                 /* the OS's packet filter; data frames are not received yet */
@@ -385,11 +398,11 @@ NDIS_STATUS NTAPI IwlMiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDI
 VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId);
 
 /* iwl7000_scan.c */
-NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params);
 BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlStartScanThread(IWL_DEVICE *Dev);
 VOID IwlStopScanThread(IWL_DEVICE *Dev);
-VOID IwlQueueScan(IWL_DEVICE *Dev);
+VOID IwlQueueScan(IWL_DEVICE *Dev, const IWL_SCAN_PARAMS *Params);
 
 /* iwl7000_nvm.c */
 NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);

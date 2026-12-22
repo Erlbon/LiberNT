@@ -136,17 +136,43 @@ IwlBuildBssList(IWL_DEVICE *Dev, PUCHAR Buffer, ULONG BufferLength, PULONG Bytes
     return Total;
 }
 
-/* The scan itself is broadcast-SSID only: a directed scan's SSID is ignored */
+/*
+ * Takes from the request the SSIDs to probe (the first IWL_SCAN_MAX_SSIDS; none means one wildcard)
+ * and whether it is a passive scan. The SSID list is read from the offset in the request, or from
+ * ucBuffer when the offset is 0, which is how nwifi lays it out. The BSS type, BSSID and the
+ * request IEs are ignored: every scan is a broadcast-BSSID infrastructure scan.
+ */
 static
 NDIS_STATUS
-IwlSetScanRequest(IWL_DEVICE *Dev, ULONG Length)
+IwlSetScanRequest(IWL_DEVICE *Dev, PVOID Buffer, ULONG Length)
 {
+    PDOT11_SCAN_REQUEST_V2 Request = Buffer;
+    IWL_SCAN_PARAMS Params = {0};
+    ULONG Offset, Count, i;
+
     if (Length < FIELD_OFFSET(DOT11_SCAN_REQUEST_V2, ucBuffer))
         return NDIS_STATUS_INVALID_LENGTH;
     if (!Dev->RadioOn)
         return NDIS_STATUS_DOT11_POWER_STATE_INVALID;
 
-    IwlQueueScan(Dev);
+    Params.Passive = ((ULONG)Request->dot11ScanType & ~(ULONG)dot11_scan_type_forced) == dot11_scan_type_passive;
+    Offset = Request->udot11SSIDsOffset ? Request->udot11SSIDsOffset : FIELD_OFFSET(DOT11_SCAN_REQUEST_V2, ucBuffer);
+    Count = min(Request->uNumOfdot11SSIDs, IWL_SCAN_MAX_SSIDS);
+    if (Count && (Offset > Length || Count * sizeof(DOT11_SSID) > Length - Offset))
+        return NDIS_STATUS_INVALID_DATA;
+
+    for (i = 0; i < Count; i++)
+    {
+        PDOT11_SSID Ssid = (PDOT11_SSID)((PUCHAR)Buffer + Offset) + i;
+
+        if (Ssid->uSSIDLength > IWL_MAX_SSID_LENGTH)
+            return NDIS_STATUS_INVALID_DATA;
+        Params.SsidLength[i] = Ssid->uSSIDLength;
+        RtlCopyMemory(Params.Ssid[i], Ssid->ucSSID, Ssid->uSSIDLength);
+    }
+    Params.NumSsids = Count ? Count : 1;
+
+    IwlQueueScan(Dev, &Params);
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -447,7 +473,7 @@ IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
 
         case OID_DOT11_SCAN_REQUEST:
         {
-            NDIS_STATUS Status = IwlSetScanRequest(Dev, Length);
+            NDIS_STATUS Status = IwlSetScanRequest(Dev, Buffer, Length);
 
             if (Status != NDIS_STATUS_SUCCESS)
                 return Status;
@@ -494,7 +520,8 @@ IwlOidMethod(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
 
         case OID_DOT11_SCAN_REQUEST:
             Request->DATA.METHOD_INFORMATION.BytesWritten = 0;
-            return IwlSetScanRequest(Dev, Request->DATA.METHOD_INFORMATION.InputBufferLength);
+            return IwlSetScanRequest(Dev, Request->DATA.METHOD_INFORMATION.InformationBuffer,
+                                     Request->DATA.METHOD_INFORMATION.InputBufferLength);
 
         default:
             return NDIS_STATUS_NOT_SUPPORTED;

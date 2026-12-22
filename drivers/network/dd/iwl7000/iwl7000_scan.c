@@ -66,10 +66,12 @@
 #define IWL_FC_BEACON               0x80        /* frame control byte 0 without the version bits */
 #define IWL_FC_PROBE_RESPONSE       0x50
 #define IWL_PROBE_RESP_IES          36          /* 24-byte header plus timestamp, interval and capability */
-#define IWL_MAX_SSID_LENGTH         32
 
 #define IWL_NVM_CHANNEL_VALID       0x0001
+#define IWL_NVM_CHANNEL_ACTIVE      0x0008      /* active scanning allowed: clear on passive-only and radar channels */
 #define IWL_NVM_NUM_CHANNELS_24     14
+#define SCAN_DIRECT_SCAN_SIZE       34          /* struct iwl_ssid_ie: id, len, ssid[32] */
+#define PHY_BAND_5                  0
 
 /* iwl_nvm_channels: the order of Dev->ChannelFlags */
 static const USHORT IwlChannelNumbers[IWL_NVM_NUM_CHANNELS] =
@@ -89,8 +91,8 @@ IwlPut16(PUCHAR Out, ULONG Value)
 }
 
 /*
- * The frame of iwl_mvm_build_scan_probe for a wildcard SSID: a 24-byte header, an empty SSID
- * element, then the 2.4 GHz rates. Returns the length of the 2.4 GHz part. The firmware does not
+ * The frame of iwl_mvm_build_scan_probe: a 24-byte header, an empty SSID element (the firmware
+ * fills in the direct SSID), then the 2.4 and the 5 GHz rates. Returns the length of the 2.4 GHz part. The firmware does not
  * advertise DS_PARAM_SET_IE_SUPPORT (capability 9 is clear), so no DS element is inserted.
  */
 static
@@ -101,6 +103,10 @@ IwlBuildProbeRequest(const IWL_DEVICE *Dev, PUCHAR Req)
     {
         0x01, 0x08, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24,     /* supported rates */
         0x32, 0x04, 0x30, 0x48, 0x60, 0x6C                              /* extended supported rates */
+    };
+    static const UCHAR Rates5[] =
+    {
+        0x01, 0x08, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C      /* supported rates: 6 to 54 Mbps, none basic */
     };
     PUCHAR Buf = Req + SCAN_PROBE_REQ_HEADER;
     PUCHAR Pos = Buf;
@@ -119,21 +125,26 @@ IwlBuildProbeRequest(const IWL_DEVICE *Dev, PUCHAR Req)
     IwlPut16(Req + 6, sizeof(Rates24));
     RtlCopyMemory(Pos, Rates24, sizeof(Rates24));
     Pos += sizeof(Rates24);
-    IwlPut16(Req + 8, (ULONG)(Pos - Buf));          /* band_data[1]: 5 GHz, empty */
-    IwlPut16(Req + 10, 0);
+    IwlPut16(Req + 8, (ULONG)(Pos - Buf));          /* band_data[1]: 5 GHz */
+    IwlPut16(Req + 10, sizeof(Rates5));
+    RtlCopyMemory(Pos, Rates5, sizeof(Rates5));
+    Pos += sizeof(Rates5);
     IwlPut16(Req + 12, (ULONG)(Pos - Buf));         /* common_data, empty */
     IwlPut16(Req + 14, 0);
     return sizeof(Rates24);
 }
 
-/* iwl_mvm_scan_lmac for an unassociated station: one active broadcast scan of the valid 2.4 GHz channels */
+/*
+ * iwl_mvm_scan_lmac for an unassociated station: one scan of every valid channel, probing the SSIDs
+ * in Params on the channels that allow active scanning (none when Params->Passive).
+ */
 static
 ULONG
-IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, PUCHAR Cmd)
+IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params, PUCHAR Cmd)
 {
     ULONG RxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_RX_CHAIN_POS) & 0xF, Dev->NvmValidRxAnt);
     ULONG TxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
-    ULONG RxChain, Count = 0, Index, Ant, i;
+    ULONG RxChain, Count = 0, Index, Ant, SsidBitmap, FirstIndex = IWL_NVM_NUM_CHANNELS, i;
     PUCHAR Channels = Cmd + SCAN_DATA;
 
     RtlZeroMemory(Cmd, SCAN_CMD_SIZE);
@@ -148,7 +159,6 @@ IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, PUCHAR Cmd)
     IwlPut16(Cmd + SCAN_RX_CHAIN_SELECT, RxChain);
     IwlPut32(Cmd + SCAN_SCAN_FLAGS, SCAN_FLAG_MATCH | SCAN_FLAG_EXTENDED_DWELL);
     /* max_out_time and suspend_time stay 0: scan_timing[IWL_SCAN_TYPE_UNASSOC] */
-    IwlPut32(Cmd + SCAN_FLAGS, PHY_BAND_24);
     IwlPut32(Cmd + SCAN_FILTER_FLAGS, MAC_FILTER_ACCEPT_GRP | MAC_FILTER_IN_BEACON);
 
     /* Linux alternates the Tx antenna per scan; the first valid one is enough for a single scan */
@@ -163,33 +173,46 @@ IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, PUCHAR Cmd)
     IwlPut32(Cmd + SCAN_TX_CMD + 4, IWL_RATE_1M_PLCP | RATE_MCS_CCK_MSK_V1 | Ant);
     IwlPut32(Cmd + SCAN_TX_CMD + SCAN_TX_CMD_SIZE + 4, IWL_RATE_6M_PLCP | Ant);
 
-    Cmd[SCAN_DIRECT_SCAN] = 0;          /* direct_scan[0]: wildcard SSID, id 0 (WLAN_EID_SSID), len 0 */
+    /* iwl_scan_build_ssids: id 0 is WLAN_EID_SSID; the channel bitmap uses bits 1-20 instead of 0-19 */
+    for (i = 0; i < Params->NumSsids; i++)
+    {
+        PUCHAR Direct = Cmd + SCAN_DIRECT_SCAN + i * SCAN_DIRECT_SCAN_SIZE;
+
+        Direct[1] = (UCHAR)Params->SsidLength[i];
+        RtlCopyMemory(Direct + 2, Params->Ssid[i], Params->SsidLength[i]);
+    }
+    SsidBitmap = Params->Passive ? 0 : ((1u << Params->NumSsids) - 1) << 1;
     IwlPut32(Cmd + SCAN_PRIO, IWL_SCAN_PRIORITY_EXT_6);
     IwlPut32(Cmd + SCAN_ITER_NUM, 1);
     Cmd[SCAN_SCHEDULE + 2] = 1;         /* schedule[0]: one iteration */
     Cmd[SCAN_SCHEDULE + 3] = 1;         /* full_scan_mul */
 
-    for (Index = 0; Index < IWL_NVM_NUM_CHANNELS_24; Index++)
+    for (Index = 0; Index < IWL_NVM_NUM_CHANNELS; Index++)
     {
         PUCHAR Channel = Channels + Count * SCAN_CHANNEL_CFG_SIZE;
 
         if (!(Dev->ChannelFlags[Index] & IWL_NVM_CHANNEL_VALID))
             continue;
 
-        /* the directed-SSID bitmap is shifted by one in this API: bit 1 selects direct_scan[0] */
-        IwlPut32(Channel, SCAN_CHANNEL_PARTIAL | 0x2);
+        if (FirstIndex == IWL_NVM_NUM_CHANNELS)
+            FirstIndex = Index;
+
+        /* a channel without the ACTIVE flag gets no SSID bits and is scanned passively */
+        IwlPut32(Channel, SCAN_CHANNEL_PARTIAL | ((Dev->ChannelFlags[Index] & IWL_NVM_CHANNEL_ACTIVE) ? SsidBitmap : 0));
         IwlPut16(Channel + 4, IwlChannelNumbers[Index]);
         IwlPut16(Channel + 6, 1);       /* iter_count */
         Count++;
     }
     Cmd[SCAN_N_CHANNELS] = (UCHAR)Count;
+    /* the PHY band is that of the first channel, as Linux sets it from params->channels[0] */
+    IwlPut32(Cmd + SCAN_FLAGS, FirstIndex < IWL_NVM_NUM_CHANNELS_24 ? PHY_BAND_24 : PHY_BAND_5);
 
     IwlBuildProbeRequest(Dev, Cmd + SCAN_DATA + SCAN_N_FW_CHANNELS * SCAN_CHANNEL_CFG_SIZE);
     return Count;
 }
 
 NDIS_STATUS
-IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params)
 {
     PUCHAR Cmd;
     ULONG Count, Waited;
@@ -199,10 +222,10 @@ IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     if (!Cmd)
         return NDIS_STATUS_RESOURCES;
 
-    Count = IwlBuildScanCommand(Dev, Fw, Cmd);
+    Count = IwlBuildScanCommand(Dev, Fw, Params, Cmd);
     if (!Count)
     {
-        DPRINT1("IWL7000: no valid 2.4 GHz channel to scan\n");
+        DPRINT1("IWL7000: no valid channel to scan\n");
         ExFreePoolWithTag(Cmd, IWL_TAG);
         return NDIS_STATUS_FAILURE;
     }
@@ -379,8 +402,14 @@ IwlScanThreadMain(PVOID Context)
 
         if (InterlockedExchange(&Dev->ScanQueued, 0))
         {
-            NDIS_STATUS ScanStatus = IwlScan(Dev, Dev->Fw);
+            IWL_SCAN_PARAMS Params;
+            NDIS_STATUS ScanStatus;
             NDIS_STATUS_INDICATION Indication;
+
+            NdisAcquireSpinLock(&Dev->Lock);
+            Params = Dev->ScanParams;
+            NdisReleaseSpinLock(&Dev->Lock);
+            ScanStatus = IwlScan(Dev, Dev->Fw, &Params);
 
             RtlZeroMemory(&Indication, sizeof(Indication));
             Indication.Header.Type = NDIS_OBJECT_TYPE_STATUS_INDICATION;
@@ -428,8 +457,11 @@ IwlStopScanThread(IWL_DEVICE *Dev)
 }
 
 VOID
-IwlQueueScan(IWL_DEVICE *Dev)
+IwlQueueScan(IWL_DEVICE *Dev, const IWL_SCAN_PARAMS *Params)
 {
+    NdisAcquireSpinLock(&Dev->Lock);
+    Dev->ScanParams = *Params;
+    NdisReleaseSpinLock(&Dev->Lock);
     InterlockedExchange(&Dev->ScanQueued, 1);
     KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
 }

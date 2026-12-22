@@ -228,7 +228,11 @@ IwlBringUp(IWL_DEVICE *Dev)
     InitStatus = IwlRunInit(Dev, Dev->Fw);
     Status = IwlRunRegular(Dev, Dev->Fw);
     if (!Dev->StayLoaded && Status == NDIS_STATUS_SUCCESS)
-        IwlStep("scan", IwlScan(Dev, Dev->Fw));
+    {
+        IWL_SCAN_PARAMS Wildcard = { 1 };
+
+        IwlStep("scan", IwlScan(Dev, Dev->Fw, &Wildcard));
+    }
 
     if (!Dev->StayLoaded || Status != NDIS_STATUS_SUCCESS || InitStatus != NDIS_STATUS_SUCCESS)
         IwlStopDevice(Dev);
