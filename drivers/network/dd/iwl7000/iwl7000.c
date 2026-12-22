@@ -134,6 +134,7 @@ static
 VOID
 IwlReleaseDevice(IWL_DEVICE *Dev)
 {
+    IwlStopScanThread(Dev);
     IwlInterruptFree(Dev);
     IwlPhyDbFree(Dev);
     IwlRxFree(Dev);
@@ -146,6 +147,7 @@ IwlReleaseDevice(IWL_DEVICE *Dev)
         NdisMUnmapIoSpace(Dev->AdapterHandle, (PVOID)Dev->Registers, Dev->RegistersLength);
     if (Dev->DmaHandle)
         NdisMDeregisterScatterGatherDma(Dev->DmaHandle);
+    NdisFreeSpinLock(&Dev->Lock);
     ExFreePoolWithTag(Dev, IWL_TAG);
 }
 
@@ -214,6 +216,8 @@ IwlMiniportInitializeEx(
 
     RtlZeroMemory(Dev, sizeof(*Dev));
     Dev->AdapterHandle = MiniportAdapterHandle;
+    Dev->RadioOn = TRUE;
+    NdisAllocateSpinLock(&Dev->Lock);
 
     /* NDIS wants the registration attributes before any resource is used; the shared memory needs a bus master with a DMA handle (as in dc21x4) */
     RtlZeroMemory(&Registration, sizeof(Registration));

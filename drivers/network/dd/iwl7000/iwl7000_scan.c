@@ -238,8 +238,48 @@ IwlHandleRxPhy(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         RtlCopyMemory(Dev->RxPhyInfo, Packet + 8, IWL_RX_PHY_INFO_SIZE);
 }
 
+/* Keep the newest beacon or probe response per BSSID; the oldest entry goes when the cache is full */
+static
+VOID
+IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Channel, LONG Rssi)
+{
+    ULONGLONG Now = KeQueryInterruptTime(), OldestTime = MAXULONGLONG;
+    ULONG Slot = MAXULONG, Oldest = 0, i;
+    ULONG IeLength = FrameLength - IWL_PROBE_RESP_IES;
+    IWL_BSS *Bss;
+
+    NdisAcquireSpinLock(&Dev->Lock);
+    for (i = 0; i < Dev->BssCount; i++)
+    {
+        if (RtlEqualMemory(Dev->Bss[i].Bssid, Frame + 16, 6))
+        {
+            Slot = i;
+            break;
+        }
+        if (Dev->Bss[i].LastSeen < OldestTime)
+        {
+            OldestTime = Dev->Bss[i].LastSeen;
+            Oldest = i;
+        }
+    }
+    if (Slot == MAXULONG)
+        Slot = Dev->BssCount < IWL_MAX_BSS ? Dev->BssCount++ : Oldest;
+
+    Bss = &Dev->Bss[Slot];
+    RtlCopyMemory(Bss->Bssid, Frame + 16, 6);
+    Bss->Channel = Channel;
+    Bss->Rssi = Rssi;
+    RtlCopyMemory(&Bss->Timestamp, Frame + 24, sizeof(Bss->Timestamp));
+    Bss->BeaconPeriod = (USHORT)(Frame[32] | (Frame[33] << 8));
+    Bss->Capability = (USHORT)(Frame[34] | (Frame[35] << 8));
+    Bss->IeLength = min(IeLength, IWL_MAX_BSS_IES);
+    RtlCopyMemory(Bss->Ies, Frame + IWL_PROBE_RESP_IES, Bss->IeLength);
+    Bss->LastSeen = Now;
+    NdisReleaseSpinLock(&Dev->Lock);
+}
+
 /*
- * iwl_mvm_rx_rx_mpdu, reduced to what a scan needs: log beacons and probe responses with good CRC.
+ * iwl_mvm_rx_rx_mpdu, reduced to what a scan needs: log beacons and probe responses with good CRC and keep them in the BSS cache.
  * Payload: iwl_rx_mpdu_res_start (le16 byte_count, le16 assist), the frame, le32 status.
  */
 static
@@ -289,12 +329,12 @@ IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     {
         LONG A = (Energy & 0xFF) ? -(LONG)(Energy & 0xFF) : -256;
         LONG B = (Energy & 0xFF00) ? -(LONG)(Energy >> 8) : -256;
+        ULONG Channel = Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL] | (Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL + 1] << 8);
 
         DPRINT1("IWL7000: %s ssid \"%s\" bssid %02x:%02x:%02x:%02x:%02x:%02x channel %u rssi %ld dBm\n",
                 FrameControl == IWL_FC_BEACON ? "beacon" : "probe response", Ssid,
-                Frame[16], Frame[17], Frame[18], Frame[19], Frame[20], Frame[21],
-                Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL] | (Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL + 1] << 8),
-                A > B ? A : B);
+                Frame[16], Frame[17], Frame[18], Frame[19], Frame[20], Frame[21], Channel, A > B ? A : B);
+        IwlUpdateBss(Dev, Frame, FrameLength, Channel, A > B ? A : B);
     }
 }
 
@@ -322,4 +362,74 @@ IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
             return TRUE;
     }
     return FALSE;
+}
+
+static
+VOID
+NTAPI
+IwlScanThreadMain(PVOID Context)
+{
+    IWL_DEVICE *Dev = Context;
+
+    for (;;)
+    {
+        KeWaitForSingleObject(&Dev->ScanEvent, Executive, KernelMode, FALSE, NULL);
+        if (Dev->StopScanThread)
+            break;
+
+        if (InterlockedExchange(&Dev->ScanQueued, 0))
+        {
+            NDIS_STATUS ScanStatus = IwlScan(Dev, Dev->Fw);
+            NDIS_STATUS_INDICATION Indication;
+
+            RtlZeroMemory(&Indication, sizeof(Indication));
+            Indication.Header.Type = NDIS_OBJECT_TYPE_STATUS_INDICATION;
+            Indication.Header.Revision = NDIS_STATUS_INDICATION_REVISION_1;
+            Indication.Header.Size = sizeof(Indication);
+            Indication.SourceHandle = Dev->AdapterHandle;
+            Indication.StatusCode = NDIS_STATUS_DOT11_SCAN_CONFIRM;
+            Indication.StatusBuffer = &ScanStatus;
+            Indication.StatusBufferSize = sizeof(ScanStatus);
+            NdisMIndicateStatusEx(Dev->AdapterHandle, &Indication);
+        }
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* The OID handlers can run at DISPATCH_LEVEL, but a scan sleeps: a system thread does it, as rtw8852bs does */
+NDIS_STATUS
+IwlStartScanThread(IWL_DEVICE *Dev)
+{
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    KeInitializeEvent(&Dev->ScanEvent, SynchronizationEvent, FALSE);
+    Status = PsCreateSystemThread(&Handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, IwlScanThreadMain, Dev);
+    if (!NT_SUCCESS(Status))
+        return NDIS_STATUS_RESOURCES;
+
+    ObReferenceObjectByHandle(Handle, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID *)&Dev->ScanThread, NULL);
+    ZwClose(Handle);
+    return NDIS_STATUS_SUCCESS;
+}
+
+VOID
+IwlStopScanThread(IWL_DEVICE *Dev)
+{
+    if (!Dev->ScanThread)
+        return;
+
+    Dev->StopScanThread = TRUE;
+    KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
+    KeWaitForSingleObject(Dev->ScanThread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(Dev->ScanThread);
+    Dev->ScanThread = NULL;
+}
+
+VOID
+IwlQueueScan(IWL_DEVICE *Dev)
+{
+    InterlockedExchange(&Dev->ScanQueued, 1);
+    KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
 }

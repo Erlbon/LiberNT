@@ -58,7 +58,97 @@ static NDIS_OID IwlSupportedOids[] =
     OID_DOT11_OPERATIONAL_RATE_SET,
     OID_DOT11_RTS_THRESHOLD,
     OID_DOT11_FRAGMENTATION_THRESHOLD,
+    OID_DOT11_SCAN_REQUEST,
+    OID_DOT11_ENUM_BSS_LIST,
+    OID_DOT11_FLUSH_BSS_LIST,
 };
+
+#define IWL_BSS_EXPIRY_100NS    (60 * 10000000ULL)
+
+static
+ULONG
+IwlChannelToFrequency(ULONG Channel)
+{
+    if (Channel == 14)
+        return 2484;
+    if (Channel < 14)
+        return 2407 + Channel * 5;
+    return 5000 + Channel * 5;
+}
+
+/* DOT11_BYTE_ARRAY of DOT11_BSS_ENTRY records with their raw elements, as rtw8852bs builds it; returns the bytes written, 0 if the buffer is too short */
+static
+ULONG
+IwlBuildBssList(IWL_DEVICE *Dev, PUCHAR Buffer, ULONG BufferLength, PULONG BytesNeeded)
+{
+    ULONGLONG Now = KeQueryInterruptTime();
+    PDOT11_BYTE_ARRAY Array;
+    PUCHAR Cursor;
+    ULONG Payload = 0, Total, i;
+
+    NdisAcquireSpinLock(&Dev->Lock);
+    for (i = 0; i < Dev->BssCount; i++)
+    {
+        if (Now - Dev->Bss[i].LastSeen <= IWL_BSS_EXPIRY_100NS)
+            Payload += FIELD_OFFSET(DOT11_BSS_ENTRY, ucBuffer) + Dev->Bss[i].IeLength;
+    }
+
+    Total = FIELD_OFFSET(DOT11_BYTE_ARRAY, ucBuffer) + Payload;
+    *BytesNeeded = Total;
+    if (!Buffer || BufferLength < Total)
+    {
+        NdisReleaseSpinLock(&Dev->Lock);
+        return 0;
+    }
+
+    Array = (PDOT11_BYTE_ARRAY)Buffer;
+    Array->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    Array->Header.Revision = DOT11_BSS_ENTRY_BYTE_ARRAY_REVISION_1;
+    Array->Header.Size = sizeof(DOT11_BYTE_ARRAY);
+    Array->uNumOfBytes = Payload;
+    Array->uTotalNumOfBytes = Payload;
+
+    Cursor = Array->ucBuffer;
+    for (i = 0; i < Dev->BssCount; i++)
+    {
+        IWL_BSS *Bss = &Dev->Bss[i];
+        PDOT11_BSS_ENTRY Entry = (PDOT11_BSS_ENTRY)Cursor;
+
+        if (Now - Bss->LastSeen > IWL_BSS_EXPIRY_100NS)
+            continue;
+
+        RtlZeroMemory(Entry, FIELD_OFFSET(DOT11_BSS_ENTRY, ucBuffer));
+        Entry->PhySpecificInfo.uChCenterFrequency = IwlChannelToFrequency(Bss->Channel);
+        RtlCopyMemory(Entry->dot11BSSID, Bss->Bssid, IWL_ADDRESS_LENGTH);
+        Entry->dot11BSSType = (Bss->Capability & 0x0002) ? dot11_BSS_type_independent : dot11_BSS_type_infrastructure;
+        Entry->lRSSI = Bss->Rssi;
+        Entry->uLinkQuality = Bss->Rssi >= -50 ? 100 : Bss->Rssi <= -100 ? 0 : (ULONG)(2 * (Bss->Rssi + 100));
+        Entry->bInRegDomain = TRUE;
+        Entry->usBeaconPeriod = Bss->BeaconPeriod ? Bss->BeaconPeriod : 100;
+        Entry->ullTimestamp = Bss->Timestamp;
+        Entry->ullHostTimestamp = Bss->LastSeen;
+        Entry->usCapabilityInformation = Bss->Capability;
+        Entry->uBufferLength = Bss->IeLength;
+        RtlCopyMemory(Entry->ucBuffer, Bss->Ies, Bss->IeLength);
+        Cursor += FIELD_OFFSET(DOT11_BSS_ENTRY, ucBuffer) + Bss->IeLength;
+    }
+    NdisReleaseSpinLock(&Dev->Lock);
+    return Total;
+}
+
+/* The scan itself is broadcast-SSID only: a directed scan's SSID is ignored */
+static
+NDIS_STATUS
+IwlSetScanRequest(IWL_DEVICE *Dev, ULONG Length)
+{
+    if (Length < FIELD_OFFSET(DOT11_SCAN_REQUEST_V2, ucBuffer))
+        return NDIS_STATUS_INVALID_LENGTH;
+    if (!Dev->RadioOn)
+        return NDIS_STATUS_DOT11_POWER_STATE_INVALID;
+
+    IwlQueueScan(Dev);
+    return NDIS_STATUS_SUCCESS;
+}
 
 NDIS_STATUS
 IwlSetGeneralAttributes(IWL_DEVICE *Dev)
@@ -185,6 +275,17 @@ IwlOidQueryDot11(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
 
         case OID_DOT11_CURRENT_PACKET_FILTER:
             return IwlQueryUlong(Request, Dev->PacketFilter);
+
+        case OID_DOT11_ENUM_BSS_LIST:
+        {
+            ULONG Needed;
+            ULONG Written = IwlBuildBssList(Dev, Request->DATA.QUERY_INFORMATION.InformationBuffer,
+                                            Request->DATA.QUERY_INFORMATION.InformationBufferLength, &Needed);
+
+            Request->DATA.QUERY_INFORMATION.BytesWritten = Written;
+            Request->DATA.QUERY_INFORMATION.BytesNeeded = Needed;
+            return Written ? NDIS_STATUS_SUCCESS : NDIS_STATUS_BUFFER_TOO_SHORT;
+        }
 
         case OID_DOT11_RTS_THRESHOLD:
             return IwlQueryUlong(Request, 2347);
@@ -344,6 +445,21 @@ IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
                 return NDIS_STATUS_INVALID_LENGTH;
             break;
 
+        case OID_DOT11_SCAN_REQUEST:
+        {
+            NDIS_STATUS Status = IwlSetScanRequest(Dev, Length);
+
+            if (Status != NDIS_STATUS_SUCCESS)
+                return Status;
+            break;
+        }
+
+        case OID_DOT11_FLUSH_BSS_LIST:
+            NdisAcquireSpinLock(&Dev->Lock);
+            Dev->BssCount = 0;
+            NdisReleaseSpinLock(&Dev->Lock);
+            break;
+
         case OID_GEN_NETWORK_LAYER_ADDRESSES:
         case OID_PNP_SET_POWER:
         case OID_PNP_ADD_WAKE_UP_PATTERN:
@@ -356,6 +472,33 @@ IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
 
     Request->DATA.SET_INFORMATION.BytesRead = Length;
     return NDIS_STATUS_SUCCESS;
+}
+
+/* nwifi reads the BSS list through a method request */
+static
+NDIS_STATUS
+IwlOidMethod(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
+{
+    switch (Request->DATA.METHOD_INFORMATION.Oid)
+    {
+        case OID_DOT11_ENUM_BSS_LIST:
+        {
+            ULONG Needed;
+            ULONG Written = IwlBuildBssList(Dev, Request->DATA.METHOD_INFORMATION.InformationBuffer,
+                                            Request->DATA.METHOD_INFORMATION.OutputBufferLength, &Needed);
+
+            Request->DATA.METHOD_INFORMATION.BytesWritten = Written;
+            Request->DATA.METHOD_INFORMATION.BytesNeeded = Needed;
+            return Written ? NDIS_STATUS_SUCCESS : NDIS_STATUS_BUFFER_TOO_SHORT;
+        }
+
+        case OID_DOT11_SCAN_REQUEST:
+            Request->DATA.METHOD_INFORMATION.BytesWritten = 0;
+            return IwlSetScanRequest(Dev, Request->DATA.METHOD_INFORMATION.InputBufferLength);
+
+        default:
+            return NDIS_STATUS_NOT_SUPPORTED;
+    }
 }
 
 NDIS_STATUS
@@ -374,6 +517,9 @@ IwlMiniportOidRequest(
 
         case NdisRequestSetInformation:
             return IwlOidSet(Dev, OidRequest);
+
+        case NdisRequestMethod:
+            return IwlOidMethod(Dev, OidRequest);
 
         default:
             return NDIS_STATUS_NOT_SUPPORTED;

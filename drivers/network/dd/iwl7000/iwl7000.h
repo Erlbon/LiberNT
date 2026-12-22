@@ -300,6 +300,23 @@ typedef struct _IWL_PHY_DB
     IWL_PHY_DB_ENTRY Txp[IWL_PHY_DB_TXP_GROUPS];
 } IWL_PHY_DB;
 
+#define IWL_MAX_BSS         48
+#define IWL_MAX_BSS_IES     768
+
+/* One beacon or probe response heard: the fixed fields and the information elements that follow them */
+typedef struct _IWL_BSS
+{
+    UCHAR Bssid[6];
+    ULONG Channel;
+    LONG Rssi;
+    USHORT Capability;
+    USHORT BeaconPeriod;
+    ULONGLONG Timestamp;
+    ULONGLONG LastSeen;
+    ULONG IeLength;
+    UCHAR Ies[IWL_MAX_BSS_IES];
+} IWL_BSS;
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
@@ -311,7 +328,14 @@ typedef struct _IWL_DEVICE
     IWL_FIRMWARE *Fw;                   /* the parsed firmware file, valid while FwRaw is */
     PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
     BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
-    BOOLEAN RadioOn;                    /* OID_DOT11_NIC_POWER_STATE as set by the OS; not yet applied to the card */
+    NDIS_SPIN_LOCK Lock;                /* protects Bss and BssCount: written by the Rx DPC, read by OIDs */
+    IWL_BSS Bss[IWL_MAX_BSS];
+    ULONG BssCount;
+    KEVENT ScanEvent;                   /* wakes ScanThread */
+    PKTHREAD ScanThread;
+    volatile LONG ScanQueued;
+    volatile BOOLEAN StopScanThread;
+    BOOLEAN RadioOn;                   /* OID_DOT11_NIC_POWER_STATE as set by the OS; not yet applied to the card */
     ULONG PacketFilter;                 /* the OS's packet filter; data frames are not received yet */
     ULONG IntMask;
     volatile LONG PendingInta;
@@ -363,6 +387,9 @@ VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID
 /* iwl7000_scan.c */
 NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
+NDIS_STATUS IwlStartScanThread(IWL_DEVICE *Dev);
+VOID IwlStopScanThread(IWL_DEVICE *Dev);
+VOID IwlQueueScan(IWL_DEVICE *Dev);
 
 /* iwl7000_nvm.c */
 NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
