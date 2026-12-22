@@ -125,6 +125,8 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("device power", IwlSendDevicePower(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("scan", IwlScan(Dev, Fw));
 
     IwlStopDevice(Dev);
     return Status;
