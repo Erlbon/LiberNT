@@ -338,3 +338,55 @@ IwlRemoveApSta(IWL_DEVICE *Dev)
 
     return IwlSendCommand(Dev, IWL_REMOVE_STA_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
 }
+
+#define IWL_ADD_STA_KEY_CMD         0x17
+#define IWL_STA_KEY_FLG_CCM         2
+#define IWL_STA_KEY_FLG_WEP_KEY_MAP (1 << 3)
+#define IWL_STA_KEY_FLG_KEYID_POS   8
+#define IWL_STA_KEY_MULTICAST       (1 << 14)
+#define IWL_STA_KEY_CMD_V1_SIZE     64
+#define IWL_PTK_KEY_OFFSET          0
+#define IWL_GTK_KEY_OFFSET          1           /* plus the key id: 1 to 4 */
+
+/*
+ * iwl_mvm_send_sta_key for a CCMP key of the AP station, as the ucode without API TKIP_MIC_KEYS and
+ * without a command version for it takes it (struct iwl_mvm_add_sta_key_cmd_v1; the approved
+ * 7265D-29 has neither): sta id, key offset, flags, the 16 key bytes and a zero receive counter. The
+ * pairwise key sits at offset 0 and a group key at 1 plus its id, so a new key replaces the old one
+ * in the same slot. Returns the command size.
+ */
+ULONG
+IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key)
+{
+    USHORT Flags = IWL_STA_KEY_FLG_WEP_KEY_MAP | IWL_STA_KEY_FLG_CCM | (USHORT)((Key->KeyId & 3) << IWL_STA_KEY_FLG_KEYID_POS);
+
+    if (Key->Group)
+        Flags |= IWL_STA_KEY_MULTICAST;
+    RtlZeroMemory(Cmd, IWL_STA_KEY_CMD_V1_SIZE);
+    Cmd[0] = IWL_AP_STA_ID;
+    Cmd[1] = Key->Group ? (UCHAR)(IWL_GTK_KEY_OFFSET + (Key->KeyId & 3)) : IWL_PTK_KEY_OFFSET;
+    IwlPut16(Cmd + 2, Flags);
+    RtlCopyMemory(Cmd + 4, Key->Key, sizeof(Key->Key));
+    return IWL_STA_KEY_CMD_V1_SIZE;
+}
+
+/* Called on the scan thread */
+NDIS_STATUS
+IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key)
+{
+    UCHAR Cmd[IWL_STA_KEY_CMD_V1_SIZE];
+    ULONG Status = 0;
+    ULONG StatusLength = 0;
+    ULONG Size = IwlBuildStaKeyCmd(Cmd, Key);
+    NDIS_STATUS NdisStatus = IwlSendCommand(Dev, IWL_ADD_STA_KEY_CMD, Cmd, Size, NULL, 0, &Status, sizeof(Status), &StatusLength);
+
+    RtlSecureZeroMemory(Cmd, sizeof(Cmd));
+    if (NdisStatus != NDIS_STATUS_SUCCESS)
+        return NdisStatus;
+    if (StatusLength < sizeof(Status) || (Status & IWL_ADD_STA_STATUS_MASK) != IWL_ADD_STA_SUCCESS)
+    {
+        DPRINT1("IWL7000: ADD_STA_KEY failed, status 0x%08lx\n", Status);
+        return NDIS_STATUS_FAILURE;
+    }
+    return NDIS_STATUS_SUCCESS;
+}

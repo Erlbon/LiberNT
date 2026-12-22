@@ -854,6 +854,59 @@ IwlMlmeProcess(IWL_DEVICE *Dev)
     if (InterlockedExchange(&Dev->DisconnectQueued, 0) && Dev->MlmeState == IWL_MLME_CONNECTED)
         IwlLeave(Dev, TRUE);
 
+    if (InterlockedExchange(&Dev->KeyPending, 0))
+    {
+        Dev->KeyStatus = Dev->MlmeState == IWL_MLME_CONNECTED ? IwlSetStaKey(Dev, &Dev->KeyRequest) : NDIS_STATUS_INVALID_STATE;
+        KeSetEvent(&Dev->KeyDone, IO_NETWORK_INCREMENT, FALSE);
+    }
+
     if (Dev->MlmeState == IWL_MLME_CONNECTED)
         IwlCheckPeerLeave(Dev);
+}
+
+/*
+ * The key OIDs, called by nwifi after the 4-way handshake. The firmware command goes out on the scan
+ * thread (IwlSendCommand has no lock), so the key is handed over and the OID waits for the answer;
+ * one key at a time. If the thread has not taken the request after 5 s the request is withdrawn.
+ */
+NDIS_STATUS
+IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length)
+{
+    IWL_KEY_REQUEST Req;
+    LARGE_INTEGER Timeout;
+    NDIS_STATUS Status = IwlDecodeKey(Oid, Buffer, Length, Dev->ConnBssid, &Req);
+
+    if (Status != NDIS_STATUS_SUCCESS || !Req.Send)
+    {
+        RtlSecureZeroMemory(&Req, sizeof(Req));
+        return Status;
+    }
+    if (Dev->MlmeState != IWL_MLME_CONNECTED)
+    {
+        RtlSecureZeroMemory(&Req, sizeof(Req));
+        return NDIS_STATUS_INVALID_STATE;
+    }
+    if (InterlockedCompareExchange(&Dev->KeyBusy, 1, 0))
+    {
+        RtlSecureZeroMemory(&Req, sizeof(Req));
+        return NDIS_STATUS_RESOURCES;
+    }
+
+    Dev->KeyRequest = Req;
+    RtlSecureZeroMemory(&Req, sizeof(Req));
+    InterlockedExchange(&Dev->KeyPending, 1);
+    KeSetEvent(&Dev->ScanEvent, IO_NETWORK_INCREMENT, FALSE);
+
+    Timeout.QuadPart = -5 * 10000000LL;
+    if (KeWaitForSingleObject(&Dev->KeyDone, Executive, KernelMode, FALSE, &Timeout) == STATUS_TIMEOUT)
+    {
+        if (InterlockedExchange(&Dev->KeyPending, 0))
+            Dev->KeyStatus = NDIS_STATUS_FAILURE;
+        else
+            KeWaitForSingleObject(&Dev->KeyDone, Executive, KernelMode, FALSE, NULL);
+    }
+    Status = Dev->KeyStatus;
+    RtlSecureZeroMemory(&Dev->KeyRequest, sizeof(Dev->KeyRequest));
+    InterlockedExchange(&Dev->KeyBusy, 0);
+    return Status;
 }

@@ -403,6 +403,15 @@ typedef struct _IWL_MAC_ASSOC
     ULONG BeaconArriveTime;             /* device clock when the beacon arrived */
 } IWL_MAC_ASSOC;
 
+/* A CCMP key for the AP station, decoded from a key OID; Send is FALSE for an OID that needs no command */
+typedef struct _IWL_KEY_REQUEST
+{
+    BOOLEAN Send;
+    BOOLEAN Group;
+    UCHAR KeyId;
+    UCHAR Key[16];
+} IWL_KEY_REQUEST;
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
@@ -467,6 +476,13 @@ typedef struct _IWL_DEVICE
     volatile ULONG TeStartUid;          /* unique id of the last time event the firmware reported started */
     volatile ULONG TeEndUid;            /* ... and ended */
     volatile ULONGLONG TeStartTime;     /* KeQueryInterruptTime at that start notification */
+
+    /* One key at a time from the key OIDs to the scan thread, which owns the command ring */
+    IWL_KEY_REQUEST KeyRequest;
+    volatile LONG KeyBusy;
+    volatile LONG KeyPending;           /* set by the OID, cleared by the thread when it takes the request */
+    NDIS_STATUS KeyStatus;
+    KEVENT KeyDone;
 } IWL_DEVICE;
 
 #define IWL_MLME_IDLE       0
@@ -534,6 +550,10 @@ VOID IwlMlmeFlushFrames(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSetMacContext(IWL_DEVICE *Dev, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc);
 NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update);
 NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
+ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
+NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
+NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);
+NDIS_STATUS IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);
 NDIS_STATUS IwlAddBinding(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendMacPower(IWL_DEVICE *Dev);

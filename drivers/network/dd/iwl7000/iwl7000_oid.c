@@ -68,6 +68,9 @@ static NDIS_OID IwlSupportedOids[] =
     OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM,
     OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM,
     OID_DOT11_PRIVACY_EXEMPTION_LIST,
+    OID_DOT11_CIPHER_KEY_MAPPING_KEY,
+    OID_DOT11_CIPHER_DEFAULT_KEY,
+    OID_DOT11_CIPHER_DEFAULT_KEY_ID,
     OID_DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR,
     OID_DOT11_CONNECT_REQUEST,
     OID_DOT11_DISCONNECT_REQUEST,
@@ -265,6 +268,72 @@ IwlSetDesiredNetwork(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length)
             return NDIS_STATUS_SUCCESS;
         }
     }
+    return NDIS_STATUS_NOT_SUPPORTED;
+}
+
+/* The key of a DOT11_KEY_ALGO_CCMP: usKeyLength covers its header and the 16 key bytes. Read bytewise: in a default key it starts at offset 22 of the OID buffer, not 4-aligned. */
+static
+NDIS_STATUS
+IwlDecodeCcmpKey(const UCHAR *Encoded, ULONG KeyLength, ULONG Available, IWL_KEY_REQUEST *Req)
+{
+    if (KeyLength != FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ucCCMPKey) + sizeof(Req->Key) || KeyLength > Available ||
+        IwlGet32(Encoded + FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ulCCMPKeyLength)) != sizeof(Req->Key))
+        return NDIS_STATUS_INVALID_LENGTH;
+    RtlCopyMemory(Req->Key, Encoded + FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ucCCMPKey), sizeof(Req->Key));
+    Req->Send = TRUE;
+    return NDIS_STATUS_SUCCESS;
+}
+
+/*
+ * OID_DOT11_CIPHER_KEY_MAPPING_KEY (a DOT11_BYTE_ARRAY around a DOT11_CIPHER_KEY_MAPPING_KEY_VALUE,
+ * the pairwise key; only the AP, Bssid, is a peer) and OID_DOT11_CIPHER_DEFAULT_KEY (the group key,
+ * index 0 to 3). Only CCMP keys are sent to the firmware (decision 3); Send stays FALSE for a delete
+ * (Linux sends nothing either) and for the key with algorithm NONE that nwifi sets to hand the
+ * firmware its credential (OID_DOT11_CIPHER_DEFAULT_KEY index 0, ignored). Direction, the static
+ * flag and the receive counter in the key are not used: the counters start at zero.
+ */
+NDIS_STATUS
+IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req)
+{
+    RtlZeroMemory(Req, sizeof(*Req));
+
+    if (Oid == OID_DOT11_CIPHER_KEY_MAPPING_KEY)
+    {
+        PDOT11_BYTE_ARRAY Array = Buffer;
+        PDOT11_CIPHER_KEY_MAPPING_KEY_VALUE Value;
+        ULONG KeyOffset = FIELD_OFFSET(DOT11_CIPHER_KEY_MAPPING_KEY_VALUE, ucKey);
+
+        if (Length < FIELD_OFFSET(DOT11_BYTE_ARRAY, ucBuffer) ||
+            Array->uNumOfBytes < KeyOffset || Array->uNumOfBytes > Length - FIELD_OFFSET(DOT11_BYTE_ARRAY, ucBuffer))
+            return NDIS_STATUS_INVALID_LENGTH;
+        Value = (PDOT11_CIPHER_KEY_MAPPING_KEY_VALUE)Array->ucBuffer;
+        if (Value->bDelete)
+            return NDIS_STATUS_SUCCESS;
+        if (Value->AlgorithmId != DOT11_CIPHER_ALGO_CCMP)
+            return NDIS_STATUS_NOT_SUPPORTED;
+        if (!RtlEqualMemory(Value->PeerMacAddr, Bssid, 6))
+            return NDIS_STATUS_INVALID_DATA;
+        return IwlDecodeCcmpKey(Value->ucKey, Value->usKeyLength, Array->uNumOfBytes - KeyOffset, Req);
+    }
+
+    if (Oid == OID_DOT11_CIPHER_DEFAULT_KEY)
+    {
+        PDOT11_CIPHER_DEFAULT_KEY_VALUE Value = Buffer;
+        ULONG KeyOffset = FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE, ucKey);
+        NDIS_STATUS Status;
+
+        if (Length < KeyOffset)
+            return NDIS_STATUS_INVALID_LENGTH;
+        if (Value->bDelete || Value->AlgorithmId == DOT11_CIPHER_ALGO_NONE)
+            return NDIS_STATUS_SUCCESS;
+        if (Value->AlgorithmId != DOT11_CIPHER_ALGO_CCMP || Value->uKeyIndex > 3)
+            return NDIS_STATUS_NOT_SUPPORTED;
+        Status = IwlDecodeCcmpKey(Value->ucKey, Value->usKeyLength, Length - KeyOffset, Req);
+        Req->Group = TRUE;
+        Req->KeyId = (UCHAR)Value->uKeyIndex;
+        return Status;
+    }
+
     return NDIS_STATUS_NOT_SUPPORTED;
 }
 
@@ -611,6 +680,17 @@ IwlOidSet(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
         }
 
         case OID_DOT11_PRIVACY_EXEMPTION_LIST:
+            break;
+
+        case OID_DOT11_CIPHER_KEY_MAPPING_KEY:
+        case OID_DOT11_CIPHER_DEFAULT_KEY:
+            return IwlSetKey(Dev, Request->DATA.SET_INFORMATION.Oid, Buffer, Length);
+
+        case OID_DOT11_CIPHER_DEFAULT_KEY_ID:
+            if (Length < sizeof(ULONG))
+                return NDIS_STATUS_INVALID_LENGTH;
+            if (*(PULONG)Buffer > 3)
+                return NDIS_STATUS_INVALID_DATA;
             break;
 
         case OID_DOT11_CONNECT_REQUEST:
