@@ -374,6 +374,8 @@ IwlMiniportHaltEx(
 
     IwlStopScanThread(Dev);
     IwlStopDevice(Dev);
+    while (Dev->RxOutstanding)      /* nwifi still holds indicated frames: their pool and buffers must outlive them */
+        NdisMSleep(10000);
     IwlReleaseDevice(Dev);
 }
 
@@ -449,14 +451,15 @@ IwlMiniportReturnNetBufferLists(
     _In_ PNET_BUFFER_LIST NetBufferLists,
     _In_ ULONG ReturnFlags)
 {
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+
     UNREFERENCED_PARAMETER(ReturnFlags);
 
     while (NetBufferLists)
     {
         PNET_BUFFER_LIST Next = NET_BUFFER_LIST_NEXT_NBL(NetBufferLists);
 
-        IwlFreeRxNbl(NetBufferLists);
+        IwlFreeRxNbl(Dev, NetBufferLists);
         NetBufferLists = Next;
     }
 }

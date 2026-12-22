@@ -284,7 +284,7 @@ IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Chann
 
 /*
  * The frames the connect code (M5e) waits for: authentication, (re)association response,
- * deauthentication and disassociation, and EAPOL data frames, when addressed to this station.
+ * deauthentication and disassociation, when addressed to this station.
  * Everything is kept as received, including the header; a full queue drops the newest frame.
  */
 static
@@ -296,7 +296,7 @@ IwlIsMlmeFrame(const IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength)
     if (FrameLength < IWL_HDR_SIZE_NONQOS || !RtlEqualMemory(Frame + 4, Dev->MacAddress, 6))
         return FALSE;
     return Fc == IWL_FC_AUTH || Fc == IWL_FC_ASSOC_RESPONSE || Fc == IWL_FC_REASSOC_RESPONSE ||
-           Fc == IWL_FC_DISASSOC || Fc == IWL_FC_DEAUTH || IwlEapolDataOffset(Frame, FrameLength);
+           Fc == IWL_FC_DISASSOC || Fc == IWL_FC_DEAUTH;
 }
 
 static
@@ -355,9 +355,9 @@ IwlMlmeFlushFrames(IWL_DEVICE *Dev)
 
 /*
  * iwl_mvm_rx_rx_mpdu, reduced to what scanning and connecting need: keep beacons and probe responses
- * with good CRC in the BSS cache, and queue the frames the MLME waits for. The 7000 family hands the
- * frame over as the air has it (a frame the firmware decrypted keeps its CCMP header and MIC, which
- * the data path of M6 has to strip).
+ * with good CRC in the BSS cache, queue the frames the MLME waits for, and pass data frames to
+ * IwlIndicateData. The 7000 family hands the frame over as the air has it (a frame the firmware
+ * decrypted keeps its CCMP header and MIC, which IwlBuildDataRx strips).
  * Payload: iwl_rx_mpdu_res_start (le16 byte_count, le16 assist), the frame, le32 status.
  */
 static
@@ -386,6 +386,11 @@ IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         return;
 
     FrameControl = Frame[0] & 0xFC;
+    if (FrameControl == IWL_FC_DATA || FrameControl == IWL_FC_QOS_DATA)
+    {
+        IwlIndicateData(Dev, Frame, FrameLength, Status);
+        return;
+    }
     if (IwlIsMlmeFrame(Dev, Frame, FrameLength))
     {
         IwlQueueMlmeFrame(Dev, Frame, FrameLength);

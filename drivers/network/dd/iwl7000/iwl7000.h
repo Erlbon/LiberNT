@@ -412,7 +412,19 @@ typedef struct _IWL_KEY_REQUEST
     UCHAR Key[16];
 } IWL_KEY_REQUEST;
 
-#define IWL_RX_NBL_CONTEXT_SIZE     (2 * sizeof(PVOID))     /* IWL_RX_NBL_CONTEXT of iwl7000_mlme.c */
+/* What IwlBuildDataRx makes of a data frame from the AP; the Rx DPC counts each */
+#define IWL_RX_DATA_OK          0
+#define IWL_RX_DATA_IGNORED     1   /* not from the AP, not for us or group, or our own frame echoed */
+#define IWL_RX_DATA_FRAGMENT    2
+#define IWL_RX_DATA_AMSDU       3
+#define IWL_RX_DATA_HTC         4   /* QoS frame with an HT control field */
+#define IWL_RX_DATA_DECRYPT     5   /* protected, but not decrypted as CCMP with a good MIC */
+#define IWL_RX_DATA_CLEAR       6   /* unprotected, other than EAPOL, while the pairwise key is in */
+#define IWL_RX_DATA_SHORT       7
+#define IWL_RX_DATA_NO_NBL      8   /* no memory or the pool is empty */
+#define IWL_RX_DATA_KINDS       9
+
+#define IWL_RX_NBL_CONTEXT_SIZE    (2 * sizeof(PVOID))     /* IWL_RX_NBL_CONTEXT of iwl7000_mlme.c */
 
 typedef struct _IWL_DEVICE
 {
@@ -486,7 +498,10 @@ typedef struct _IWL_DEVICE
     NDIS_STATUS KeyStatus;
     KEVENT KeyDone;
 
-    NDIS_HANDLE RxNblPool;              /* the EAPOL frames indicated to nwifi */
+    NDIS_HANDLE RxNblPool;              /* the data frames indicated to nwifi */
+    volatile LONG RxOutstanding;        /* indicated lists nwifi has not returned yet: halt waits for 0 */
+    volatile LONG RxData[IWL_RX_DATA_KINDS];    /* data frames by IwlBuildDataRx verdict; [IWL_RX_DATA_OK] = indicated */
+    volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware: clear data is refused */
 } IWL_DEVICE;
 
 #define IWL_MLME_IDLE       0
@@ -558,9 +573,10 @@ ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
 NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
 extern const UCHAR IwlEapolSnap[8];
 ULONG IwlEapolDataOffset(const UCHAR *Frame, ULONG Length);
-VOID IwlIndicateEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Header);
-VOID IwlFreeRxNbl(PNET_BUFFER_LIST Nbl);
+VOID IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status);
+VOID IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl);
 ULONG IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header);
+ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid, BOOLEAN PairwiseKey, PULONG OutLength);
 BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
 NDIS_STATUS IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
 NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);

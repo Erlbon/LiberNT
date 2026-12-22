@@ -395,7 +395,8 @@ IwlEapolDataOffset(const UCHAR *Frame, ULONG Length)
 
 /*
  * The frame as nwifi takes it from the miniport (NwifiTranslateRxFrame): the same frame without the
- * QoS control field, as a plain data frame. Header is IwlEapolDataOffset of In; Out holds Length bytes at most.
+ * QoS control field, as a plain data frame. Header is where the payload starts in In (the MAC header,
+ * 24 or 26 bytes, and any CCMP header); Out holds Length bytes at most.
  * Returns the length of Out.
  */
 ULONG
@@ -406,6 +407,57 @@ IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header)
     Out[1] = In[1] & 0x7F;
     RtlCopyMemory(Out + IWL_HDR_SIZE_NONQOS, In + Header, Length - Header);
     return Length - Header + IWL_HDR_SIZE_NONQOS;
+}
+
+#define IWL_RX_STATUS_MIC_OK        0x40        /* RX_MPDU_RES_STATUS_MIC_OK, fw_api_rx.h */
+#define IWL_RX_STATUS_ENC_MASK      0x700       /* RX_MPDU_RES_STATUS_SEC_ENC_MSK */
+#define IWL_RX_STATUS_ENC_CCM       0x200       /* RX_MPDU_RES_STATUS_SEC_CCM_ENC */
+#define IWL_CCMP_HEADER_LENGTH      8
+#define IWL_CCMP_MIC_LENGTH         8
+
+/*
+ * A data frame from the AP, as the 7000 ucode hands it over (a decrypted frame keeps its CCMP header
+ * and MIC), turned into the plain 802.11 data frame nwifi takes: protected bit, CCMP header, MIC and
+ * QoS control gone. Returns IWL_RX_DATA_OK with Out (Length bytes at most) and its length in OutLength,
+ * or the reason to drop the frame. Status is the Rx status word, Length at least 24.
+ */
+ULONG
+IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid,
+               BOOLEAN PairwiseKey, PULONG OutLength)
+{
+    ULONG Header = IWL_HDR_SIZE_NONQOS + ((Frame[0] & 0xFC) == IWL_FC_QOS_DATA ? 2 : 0);
+    ULONG Crypt = 0;
+
+    if (Length < Header)
+        return IWL_RX_DATA_SHORT;
+    if ((Frame[1] & 0x03) != 0x02 || !RtlEqualMemory(Frame + 10, Bssid, 6) ||
+        (!(Frame[4] & 1) && !RtlEqualMemory(Frame + 4, Own, 6)) || RtlEqualMemory(Frame + 16, Own, 6))
+        return IWL_RX_DATA_IGNORED;
+    if ((Frame[1] & 0x04) || (Frame[22] & 0x0F))
+        return IWL_RX_DATA_FRAGMENT;
+    if (Header != IWL_HDR_SIZE_NONQOS)
+    {
+        if (Frame[24] & 0x80)
+            return IWL_RX_DATA_AMSDU;
+        if (Frame[1] & 0x80)
+            return IWL_RX_DATA_HTC;
+    }
+
+    if (Frame[1] & 0x40)
+    {
+        if ((Status & IWL_RX_STATUS_ENC_MASK) != IWL_RX_STATUS_ENC_CCM || !(Status & IWL_RX_STATUS_MIC_OK))
+            return IWL_RX_DATA_DECRYPT;
+        Crypt = IWL_CCMP_HEADER_LENGTH;
+    }
+    else if (PairwiseKey && !IwlEapolDataOffset(Frame, Length))
+        return IWL_RX_DATA_CLEAR;
+
+    if (Length < Header + Crypt + sizeof(IwlEapolSnap) + (Crypt ? IWL_CCMP_MIC_LENGTH : 0))
+        return IWL_RX_DATA_SHORT;
+
+    *OutLength = IwlBuildEapolRx(Out, Frame, Length - (Crypt ? IWL_CCMP_MIC_LENGTH : 0), Header + Crypt);
+    Out[1] &= ~0x40;
+    return IWL_RX_DATA_OK;
 }
 
 /*
@@ -724,6 +776,7 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
     }
     IwlUnprotectSession(Dev);
     IwlSetMacContext(Dev, NULL, NULL);
+    InterlockedExchange(&Dev->PairwiseKey, 0);
     InterlockedExchange(&Dev->MlmeState, IWL_MLME_IDLE);
 }
 
@@ -853,9 +906,10 @@ IwlConnect(IWL_DEVICE *Dev)
 }
 
 /*
- * An EAPOL frame for nwifi's supplicant: a frame of the right kind (IwlEapolDataOffset) from the
- * AP goes up as an 802.11 data frame in a net buffer list of its own, which IwlFreeRxNbl frees when
- * nwifi returns it. The pool is the device's, the buffer and MDL are kept in the list's context.
+ * A data frame from the AP (EAPOL included), straight from the Rx DPC: IwlBuildDataRx makes the plain
+ * 802.11 frame nwifi takes, which goes up in a net buffer list of its own from the device pool; a drop
+ * is counted in Dev->RxData. IwlFreeRxNbl frees the list when nwifi returns it (Dev->RxOutstanding
+ * counts them, halt waits for 0). The buffer and MDL are kept in the list's context.
  */
 typedef struct _IWL_RX_NBL_CONTEXT
 {
@@ -864,18 +918,32 @@ typedef struct _IWL_RX_NBL_CONTEXT
 } IWL_RX_NBL_CONTEXT;
 
 VOID
-IwlIndicateEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Header)
+IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
 {
-    PUCHAR Buffer = ExAllocatePoolWithTag(NonPagedPool, Length, IWL_TAG);
-    PNET_BUFFER_LIST Nbl;
-    PMDL Mdl;
-    ULONG OutLength;
+    PUCHAR Buffer;
+    PNET_BUFFER_LIST Nbl = NULL;
+    PMDL Mdl = NULL;
+    ULONG OutLength, Verdict;
 
-    if (!Buffer)
+    if (Dev->MlmeState != IWL_MLME_CONNECTED)
         return;
-    OutLength = IwlBuildEapolRx(Buffer, Frame, Length, Header);
-    Mdl = NdisAllocateMdl(Dev->AdapterHandle, Buffer, OutLength);
-    Nbl = Mdl ? NdisAllocateNetBufferAndNetBufferList(Dev->RxNblPool, sizeof(IWL_RX_NBL_CONTEXT), 0, Mdl, 0, OutLength) : NULL;
+
+    Buffer = ExAllocatePoolWithTag(NonPagedPool, Length, IWL_TAG);
+    if (!Buffer)
+    {
+        InterlockedIncrement(&Dev->RxData[IWL_RX_DATA_NO_NBL]);
+        return;
+    }
+    Verdict = IwlBuildDataRx(Buffer, Frame, Length, Status, Dev->MacAddress, Dev->ConnBssid, Dev->PairwiseKey != 0, &OutLength);
+    if (Verdict == IWL_RX_DATA_OK)
+    {
+        Mdl = NdisAllocateMdl(Dev->AdapterHandle, Buffer, OutLength);
+        if (Mdl)
+            Nbl = NdisAllocateNetBufferAndNetBufferList(Dev->RxNblPool, sizeof(IWL_RX_NBL_CONTEXT), 0, Mdl, 0, OutLength);
+        if (!Nbl)
+            Verdict = IWL_RX_DATA_NO_NBL;
+    }
+    InterlockedIncrement(&Dev->RxData[Verdict]);
     if (!Nbl)
     {
         if (Mdl)
@@ -883,19 +951,22 @@ IwlIndicateEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Header
         ExFreePoolWithTag(Buffer, IWL_TAG);
         return;
     }
+
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Buffer = Buffer;
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Mdl = Mdl;
-    NdisMIndicateReceiveNetBufferLists(Dev->AdapterHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
+    InterlockedIncrement(&Dev->RxOutstanding);
+    NdisMIndicateReceiveNetBufferLists(Dev->AdapterHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
 }
 
 VOID
-IwlFreeRxNbl(PNET_BUFFER_LIST Nbl)
+IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
 {
     IWL_RX_NBL_CONTEXT Context = *(IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl);
 
     NdisFreeNetBufferList(Nbl);
     NdisFreeMdl(Context.Mdl);
     ExFreePoolWithTag(Context.Buffer, IWL_TAG);
+    InterlockedDecrement(&Dev->RxOutstanding);
 }
 
 /*
@@ -917,24 +988,18 @@ IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
 
 /*
  * While connected, the frames the AP sends the MLME: a deauthentication or disassociation ends the
- * connection; an EAPOL frame goes up to nwifi.
+ * connection.
  */
 static
 VOID
 IwlProcessPeerFrames(IWL_DEVICE *Dev)
 {
     UCHAR Frame[IWL_MLME_FRAME_MAX];
-    ULONG Length, Reason, Header;
+    ULONG Length, Reason;
     DOT11_DISASSOCIATION_PARAMETERS Params;
 
     while ((Length = IwlMlmeGetFrame(Dev, Frame)) != 0)
     {
-        if ((Header = IwlEapolDataOffset(Frame, Length)) != 0)
-        {
-            if (RtlEqualMemory(Frame + 10, Dev->ConnBssid, 6))
-                IwlIndicateEapol(Dev, Frame, Length, Header);
-            continue;
-        }
         if (!IwlParseLeave(Frame, Length, Dev->ConnBssid, &Reason))
             continue;
 
@@ -973,6 +1038,8 @@ IwlMlmeProcess(IWL_DEVICE *Dev)
     if (InterlockedExchange(&Dev->KeyPending, 0))
     {
         Dev->KeyStatus = Dev->MlmeState == IWL_MLME_CONNECTED ? IwlSetStaKey(Dev, &Dev->KeyRequest) : NDIS_STATUS_INVALID_STATE;
+        if (Dev->KeyStatus == NDIS_STATUS_SUCCESS && !Dev->KeyRequest.Group)
+            InterlockedExchange(&Dev->PairwiseKey, 1);
         KeSetEvent(&Dev->KeyDone, IO_NETWORK_INCREMENT, FALSE);
     }
 
