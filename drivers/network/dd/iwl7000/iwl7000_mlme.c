@@ -523,6 +523,39 @@ IwlIndicate(IWL_DEVICE *Dev, NDIS_STATUS Code, PVOID Buffer, ULONG Size)
     NdisMIndicateStatusEx(Dev->AdapterHandle, &Indication);
 }
 
+/* nwifi takes the link speed of its media-connect state from this indication */
+static
+VOID
+IwlIndicateLinkState(IWL_DEVICE *Dev, BOOLEAN Connected)
+{
+    NDIS_LINK_STATE State;
+
+    IwlFillLinkState(&State, Connected, Dev->LinkSpeed);
+    IwlIndicate(Dev, NDIS_STATUS_LINK_STATE, &State, sizeof(State));
+}
+
+/* The signal of the AP as the beacon had it when we chose it: nothing measures it while connected yet */
+static
+VOID
+IwlIndicateLinkQuality(IWL_DEVICE *Dev, const UCHAR *Bssid, LONG Rssi)
+{
+    struct
+    {
+        DOT11_LINK_QUALITY_PARAMETERS Params;
+        DOT11_LINK_QUALITY_ENTRY Entry;
+    } Quality;
+
+    RtlZeroMemory(&Quality, sizeof(Quality));
+    Quality.Params.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    Quality.Params.Header.Revision = DOT11_LINK_QUALITY_PARAMETERS_REVISION_1;
+    Quality.Params.Header.Size = sizeof(Quality.Params);
+    Quality.Params.uLinkQualityListSize = 1;
+    Quality.Params.uLinkQualityListOffset = sizeof(Quality.Params);
+    RtlCopyMemory(Quality.Entry.PeerMacAddr, Bssid, 6);
+    Quality.Entry.ucLinkQuality = IwlLinkQuality(Rssi);
+    IwlIndicate(Dev, NDIS_STATUS_DOT11_LINK_QUALITY, &Quality, sizeof(Quality));
+}
+
 static
 VOID
 IwlIndicateConnectionComplete(IWL_DEVICE *Dev, ULONG Status)
@@ -774,6 +807,8 @@ static
 VOID
 IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
 {
+    BOOLEAN Connected;
+
     if (Dev->ApStaAdded)
     {
         if (SendDeauth)
@@ -787,6 +822,7 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
         IwlRemoveApSta(Dev);
         Dev->ApStaAdded = FALSE;
     }
+    Connected = Dev->MlmeState == IWL_MLME_CONNECTED;
     IwlUnprotectSession(Dev);
     IwlSetMacContext(Dev, NULL, NULL);
     NdisAcquireSpinLock(&Dev->Tx.BssLock);
@@ -795,6 +831,9 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
     RtlSecureZeroMemory(Dev->PtkKey, sizeof(Dev->PtkKey));
     NdisReleaseSpinLock(&Dev->Tx.BssLock);
     InterlockedExchange(&Dev->MlmeState, IWL_MLME_IDLE);
+    InterlockedExchange(&Dev->LinkSpeed, 0);
+    if (Connected)
+        IwlIndicateLinkState(Dev, FALSE);
 }
 
 /* rs_initialize_lq for the AP station once it is associated; without it data stays at the lowest rate */
@@ -808,9 +847,15 @@ IwlSetLq(IWL_DEVICE *Dev, const IWL_BSS *Bss)
                                IwlValidTxAnt(Dev, Dev->Fw));
 
     if (Size && IwlSendCommand(Dev, IWL_LQ_CMD, Cmd, Size, NULL, 0, NULL, 0, NULL) == NDIS_STATUS_SUCCESS)
+    {
         InterlockedExchange(&Dev->LqValid, 1);
+        InterlockedExchange(&Dev->LinkSpeed, IwlLqLinkSpeed(Cmd));
+    }
     else
+    {
         DPRINT1("IWL7000: no link quality table, data stays at the lowest rate\n");
+        InterlockedExchange(&Dev->LinkSpeed, Is5Ghz ? 60000 : 10000);
+    }
 }
 
 /* The steps of iwl_mvm_mac_sta_state for a new station, in Linux's order; returns a DOT11_ASSOC_STATUS */
@@ -934,8 +979,10 @@ IwlConnect(IWL_DEVICE *Dev)
     {
         Dev->ConnSecure = Secure;
         InterlockedExchange(&Dev->MlmeState, IWL_MLME_CONNECTED);
+        IwlIndicateLinkState(Dev, TRUE);
         IwlIndicateAssociationComplete(Dev, Conn, Secure);
         IwlIndicateConnectionComplete(Dev, DOT11_CONNECTION_STATUS_SUCCESS);
+        IwlIndicateLinkQuality(Dev, Conn->Bss.Bssid, Conn->Bss.Rssi);
     }
     ExFreePoolWithTag(Conn, IWL_TAG);
 }
@@ -987,6 +1034,7 @@ IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
         return;
     }
 
+    InterlockedExchangeAdd64(&Dev->RxBytes, OutLength);
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Buffer = Buffer;
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Mdl = Mdl;
     InterlockedIncrement(&Dev->RxOutstanding);
@@ -1013,6 +1061,7 @@ NDIS_STATUS
 IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
 {
     BOOLEAN Protect, Eapol;
+    NDIS_STATUS Status;
 
     if (Dev->MlmeState != IWL_MLME_CONNECTED)
         return NDIS_STATUS_INVALID_STATE;
@@ -1023,7 +1072,15 @@ IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
         return NDIS_STATUS_INVALID_STATE;
     if (Dev->Tx.CmdPending)
         return NDIS_STATUS_RESOURCES;
-    return IwlTxFrame(Dev, Frame, Length, IWL_AP_STA_ID, Dev->ConnChannel > 14, Protect, Dev->LqValid && !Eapol);
+    Status = IwlTxFrame(Dev, Frame, Length, IWL_AP_STA_ID, Dev->ConnChannel > 14, Protect, Dev->LqValid && !Eapol);
+    if (Status == NDIS_STATUS_SUCCESS)
+    {
+        InterlockedIncrement(&Dev->TxOk);
+        InterlockedExchangeAdd64(&Dev->TxBytes, Length);
+    }
+    else
+        InterlockedIncrement(&Dev->TxError);
+    return Status;
 }
 
 /*

@@ -499,3 +499,17 @@ IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, UL
     }
     return IWL_LQ_CMD_SIZE;
 }
+
+/* The speed of a link quality table's first rate, in units of 100 bps (OID_GEN_LINK_SPEED); 0 if it is no legacy rate */
+ULONG
+IwlLqLinkSpeed(const UCHAR *Cmd)
+{
+    ULONG Plcp = IwlGet32(Cmd + 20) & 0xFF, Rate;
+
+    for (Rate = 0; Rate < IWL_LEGACY_RATES; Rate++)
+    {
+        if (IwlLegacyPlcp[Rate] == Plcp)
+            return IwlLegacyUnits[Rate] * 5000;
+    }
+    return 0;
+}

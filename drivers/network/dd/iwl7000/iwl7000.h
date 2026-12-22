@@ -514,6 +514,9 @@ typedef struct _IWL_DEVICE
     volatile LONG RxOutstanding;        /* indicated lists nwifi has not returned yet: halt waits for 0 */
     volatile LONG RxData[IWL_RX_DATA_KINDS];    /* data frames by IwlBuildDataRx verdict; [IWL_RX_DATA_OK] = indicated */
     volatile LONG LqValid;              /* the link quality command is in: data frames use the firmware rate table */
+    volatile LONG LinkSpeed;            /* the first rate of the table in units of 100 bps while connected, else 0 */
+    volatile LONG TxOk, TxError;        /* data frames put on the ring, and those that failed */
+    volatile LONG64 TxBytes, RxBytes;   /* 802.11 bytes of those, and of the frames indicated up */
     volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware: clear data is refused */
     BOOLEAN ConnSecure;                 /* the connection is WPA2-PSK: data waits for the pairwise key */
     UCHAR PtkKey[16];                   /* the pairwise key and its last packet number, under Tx.BssLock; wiped when the connection ends */
@@ -590,6 +593,10 @@ NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
 ULONG IwlLegacyRateMask(const UCHAR *Ies, ULONG Length, BOOLEAN Is5Ghz);
 ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, ULONG ValidAnt);
 ULONG IwlValidTxAnt(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+ULONG IwlLqLinkSpeed(const UCHAR *Cmd);
+VOID IwlRxCounters(const volatile LONG *RxData, PULONG Ok, PULONG Errors, PULONG NoBuffer);
+UCHAR IwlLinkQuality(LONG Rssi);
+VOID IwlFillLinkState(PNDIS_LINK_STATE State, BOOLEAN Connected, ULONG LinkSpeed);
 extern const UCHAR IwlEapolSnap[8];
 ULONG IwlEapolDataOffset(const UCHAR *Frame, ULONG Length);
 VOID IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status);

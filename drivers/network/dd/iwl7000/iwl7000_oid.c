@@ -35,6 +35,8 @@ static NDIS_OID IwlSupportedOids[] =
     OID_GEN_MAXIMUM_LOOKAHEAD,
     OID_GEN_LINK_SPEED,
     OID_GEN_MEDIA_CONNECT_STATUS,
+    OID_GEN_LINK_STATE,
+    OID_GEN_STATISTICS,
     OID_GEN_MAXIMUM_SEND_PACKETS,
     OID_GEN_MAC_OPTIONS,
     OID_GEN_XMIT_OK,
@@ -337,6 +339,35 @@ IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_K
     return NDIS_STATUS_NOT_SUPPORTED;
 }
 
+/*
+ * The counts OID_GEN_RCV_OK, _RCV_ERROR and _RCV_NO_BUFFER report, from the data frame verdicts of
+ * IwlBuildDataRx: frames that are not for us are no error; frames we cannot deliver (fragments,
+ * A-MSDU, HT control, a bad MIC, clear data on a secured link, short ones) are.
+ */
+VOID
+IwlRxCounters(const volatile LONG *RxData, PULONG Ok, PULONG Errors, PULONG NoBuffer)
+{
+    ULONG Kind;
+
+    *Ok = RxData[IWL_RX_DATA_OK];
+    *NoBuffer = RxData[IWL_RX_DATA_NO_NBL];
+    *Errors = 0;
+    for (Kind = 0; Kind < IWL_RX_DATA_KINDS; Kind++)
+    {
+        if (Kind != IWL_RX_DATA_OK && Kind != IWL_RX_DATA_IGNORED && Kind != IWL_RX_DATA_NO_NBL)
+            *Errors += RxData[Kind];
+    }
+}
+
+/* DOT11_LINK_QUALITY_ENTRY quality, 0 to 100, from the signal in dBm: the 2 * (RSSI + 100) nwifi inverts */
+UCHAR
+IwlLinkQuality(LONG Rssi)
+{
+    LONG Quality = 2 * (Rssi + 100);
+
+    return (UCHAR)(Quality < 0 ? 0 : Quality > 100 ? 100 : Quality);
+}
+
 NDIS_STATUS
 IwlSetGeneralAttributes(IWL_DEVICE *Dev)
 {
@@ -373,6 +404,21 @@ IwlSetGeneralAttributes(IWL_DEVICE *Dev)
     General.SupportedOidListLength = sizeof(IwlSupportedOids);
 
     return NdisMSetMiniportAttributes(Dev->AdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&General);
+}
+
+/* NDIS_LINK_STATE for OID_GEN_LINK_STATE and the NDIS_STATUS_LINK_STATE indication; LinkSpeed is in units of 100 bps */
+VOID
+IwlFillLinkState(PNDIS_LINK_STATE State, BOOLEAN Connected, ULONG LinkSpeed)
+{
+    RtlZeroMemory(State, sizeof(*State));
+    State->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    State->Header.Revision = NDIS_LINK_STATE_REVISION_1;
+    State->Header.Size = sizeof(*State);
+    State->MediaConnectState = Connected ? MediaConnectStateConnected : MediaConnectStateDisconnected;
+    State->MediaDuplexState = MediaDuplexStateFull;
+    State->XmitLinkSpeed = Connected ? (ULONG64)LinkSpeed * 100 : NDIS_LINK_SPEED_UNKNOWN;
+    State->RcvLinkSpeed = State->XmitLinkSpeed;
+    State->PauseFunctions = NdisPauseFunctionsUnsupported;
 }
 
 static
@@ -581,10 +627,18 @@ IwlOidQuery(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
             return IwlQueryUlong(Request, Dev->PacketFilter);
 
         case OID_GEN_LINK_SPEED:
-            return IwlQueryUlong(Request, 0);
+            return IwlQueryUlong(Request, Dev->MlmeState == IWL_MLME_CONNECTED ? Dev->LinkSpeed : 0);
 
         case OID_GEN_MEDIA_CONNECT_STATUS:
-            return IwlQueryUlong(Request, NdisMediaStateDisconnected);
+            return IwlQueryUlong(Request, Dev->MlmeState == IWL_MLME_CONNECTED ? NdisMediaStateConnected : NdisMediaStateDisconnected);
+
+        case OID_GEN_LINK_STATE:
+        {
+            NDIS_LINK_STATE State;
+
+            IwlFillLinkState(&State, Dev->MlmeState == IWL_MLME_CONNECTED, Dev->LinkSpeed);
+            return IwlQueryBuffer(Request, &State, sizeof(State));
+        }
 
         case OID_GEN_MAXIMUM_SEND_PACKETS:
             return IwlQueryUlong(Request, 1);
@@ -594,11 +648,46 @@ IwlOidQuery(IWL_DEVICE *Dev, PNDIS_OID_REQUEST Request)
                                           NDIS_MAC_OPTION_NO_LOOPBACK);
 
         case OID_GEN_XMIT_OK:
-        case OID_GEN_RCV_OK:
+            return IwlQueryUlong(Request, Dev->TxOk);
+
         case OID_GEN_XMIT_ERROR:
+            return IwlQueryUlong(Request, Dev->TxError);
+
+        case OID_GEN_RCV_OK:
         case OID_GEN_RCV_ERROR:
         case OID_GEN_RCV_NO_BUFFER:
-            return IwlQueryUlong(Request, 0);
+        {
+            ULONG Ok, Errors, NoBuffer;
+            NDIS_OID Oid = Request->DATA.QUERY_INFORMATION.Oid;
+
+            IwlRxCounters(Dev->RxData, &Ok, &Errors, &NoBuffer);
+            return IwlQueryUlong(Request, Oid == OID_GEN_RCV_OK ? Ok : Oid == OID_GEN_RCV_ERROR ? Errors : NoBuffer);
+        }
+
+        case OID_GEN_STATISTICS:
+        {
+            NDIS_STATISTICS_INFO Stats;
+            ULONG Ok, Errors, NoBuffer;
+
+            IwlRxCounters(Dev->RxData, &Ok, &Errors, &NoBuffer);
+            RtlZeroMemory(&Stats, sizeof(Stats));
+            Stats.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+            Stats.Header.Revision = NDIS_STATISTICS_INFO_REVISION_1;
+            Stats.Header.Size = sizeof(Stats);
+            Stats.SupportedStatistics = NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_RCV |
+                                        NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_XMIT |
+                                        NDIS_STATISTICS_FLAGS_VALID_BYTES_RCV |
+                                        NDIS_STATISTICS_FLAGS_VALID_BYTES_XMIT |
+                                        NDIS_STATISTICS_FLAGS_VALID_RCV_ERROR |
+                                        NDIS_STATISTICS_FLAGS_VALID_XMIT_ERROR;
+            Stats.ifHCInOctets = Dev->RxBytes;
+            Stats.ifHCInUcastPkts = Ok;
+            Stats.ifHCOutOctets = Dev->TxBytes;
+            Stats.ifHCOutUcastPkts = Dev->TxOk;
+            Stats.ifInErrors = Errors;
+            Stats.ifOutErrors = Dev->TxError;
+            return IwlQueryBuffer(Request, &Stats, sizeof(Stats));
+        }
 
         default:
             return IwlOidQueryDot11(Dev, Request);
