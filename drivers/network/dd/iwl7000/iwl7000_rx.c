@@ -151,7 +151,6 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 
     IwlTxHandleResponse(Dev, Packet, Length);
     IwlCalibHandleNotification(Dev, Packet, Length);
-    IwlScanHandleNotification(Dev, Packet, Length);
 
     if (Cmd == IWL_UCODE_ALIVE_NTFY && Group == 0 && Length >= 8 + sizeof(USHORT))
     {
@@ -160,7 +159,7 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         DPRINT1("IWL7000: ALIVE notification, status 0x%04x\n", Status);
         InterlockedExchange(&Dev->AliveStatus, Status ? Status : 1);
     }
-    else
+    else if (!IwlScanHandleNotification(Dev, Packet, Length))
     {
         DPRINT1("IWL7000: Rx cmd 0x%02x group 0x%02x, %lu bytes, ignored\n", Cmd, Group, Length);
     }

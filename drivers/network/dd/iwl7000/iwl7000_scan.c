@@ -57,6 +57,17 @@
 #define PHY_RX_CHAIN_FORCE_MIMO_SEL_POS     7
 #define IWL_SCAN_OFFLOAD_COMPLETED  1
 
+#define IWL_NTFY_RX_PHY             0xC0
+#define IWL_NTFY_RX_MPDU            0xC1
+#define IWL_RX_PHY_CHANNEL          22          /* struct iwl_rx_phy_info: le16 channel */
+#define IWL_RX_PHY_ENERGY           28          /* non_cfg_phy[1]: antenna energy */
+#define RX_MPDU_RES_STATUS_CRC_OK       0x1
+#define RX_MPDU_RES_STATUS_OVERRUN_OK   0x2
+#define IWL_FC_BEACON               0x80        /* frame control byte 0 without the version bits */
+#define IWL_FC_PROBE_RESPONSE       0x50
+#define IWL_PROBE_RESP_IES          36          /* 24-byte header plus timestamp, interval and capability */
+#define IWL_MAX_SSID_LENGTH         32
+
 #define IWL_NVM_CHANNEL_VALID       0x0001
 #define IWL_NVM_NUM_CHANNELS_24     14
 
@@ -218,13 +229,97 @@ IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     return Dev->ScanStatus == IWL_SCAN_OFFLOAD_COMPLETED ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE;
 }
 
-/* SCAN_OFFLOAD_COMPLETE: struct iwl_periodic_scan_complete, status at byte 2 of the payload */
+/* iwl_mvm_rx_rx_phy_cmd: keep the phy info that precedes each REPLY_RX_MPDU_CMD */
+static
 VOID
-IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+IwlHandleRxPhy(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 {
-    if (Packet[4] != IWL_NTFY_SCAN_OFFLOAD_COMPLETE || Packet[5] != 0 || Length < 8 + 4)
+    if (Length >= 8 + IWL_RX_PHY_INFO_SIZE)
+        RtlCopyMemory(Dev->RxPhyInfo, Packet + 8, IWL_RX_PHY_INFO_SIZE);
+}
+
+/*
+ * iwl_mvm_rx_rx_mpdu, reduced to what a scan needs: log beacons and probe responses with good CRC.
+ * Payload: iwl_rx_mpdu_res_start (le16 byte_count, le16 assist), the frame, le32 status.
+ */
+static
+VOID
+IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+{
+    const UCHAR *Res = Packet + 8;
+    const UCHAR *Frame = Res + 4;
+    const UCHAR *Ies;
+    const UCHAR *End;
+    ULONG FrameLength, Status, Energy, FrameControl;
+    CHAR Ssid[IWL_MAX_SSID_LENGTH + 1] = "";
+    ULONG i;
+
+    if (Length < 8 + 4)
         return;
 
-    DPRINT1("IWL7000: scan complete, status %u, EBS status %u\n", Packet[8 + 2], Packet[8 + 3]);
-    InterlockedExchange(&Dev->ScanStatus, Packet[8 + 2]);
+    FrameLength = Res[0] | (Res[1] << 8);
+    if (8 + 4 + FrameLength + 4 > Length || FrameLength < IWL_PROBE_RESP_IES)
+        return;
+
+    Status = Frame[FrameLength] | (Frame[FrameLength + 1] << 8) | (Frame[FrameLength + 2] << 16) |
+             ((ULONG)Frame[FrameLength + 3] << 24);
+    if ((Status & (RX_MPDU_RES_STATUS_CRC_OK | RX_MPDU_RES_STATUS_OVERRUN_OK)) !=
+        (RX_MPDU_RES_STATUS_CRC_OK | RX_MPDU_RES_STATUS_OVERRUN_OK))
+        return;
+
+    FrameControl = Frame[0] & 0xFC;
+    if (FrameControl != IWL_FC_BEACON && FrameControl != IWL_FC_PROBE_RESPONSE)
+        return;
+
+    /* the SSID element is the first one after the 12 fixed bytes */
+    Ies = Frame + IWL_PROBE_RESP_IES;
+    End = Frame + FrameLength;
+    for (; Ies + 2 <= End && Ies + 2 + Ies[1] <= End; Ies += 2 + Ies[1])
+    {
+        if (Ies[0] != 0)
+            continue;
+        for (i = 0; i < Ies[1] && i < IWL_MAX_SSID_LENGTH; i++)
+            Ssid[i] = (Ies[2 + i] >= 0x20 && Ies[2 + i] < 0x7F) ? (CHAR)Ies[2 + i] : '?';
+        Ssid[i] = 0;
+        break;
+    }
+
+    /* iwl_mvm_get_signal_strength: antenna A in byte 0, B in byte 1 of non_cfg_phy[1], positive dBm values, 0 = no antenna */
+    Energy = Dev->RxPhyInfo[IWL_RX_PHY_ENERGY] | (Dev->RxPhyInfo[IWL_RX_PHY_ENERGY + 1] << 8);
+    {
+        LONG A = (Energy & 0xFF) ? -(LONG)(Energy & 0xFF) : -256;
+        LONG B = (Energy & 0xFF00) ? -(LONG)(Energy >> 8) : -256;
+
+        DPRINT1("IWL7000: %s ssid \"%s\" bssid %02x:%02x:%02x:%02x:%02x:%02x channel %u rssi %ld dBm\n",
+                FrameControl == IWL_FC_BEACON ? "beacon" : "probe response", Ssid,
+                Frame[16], Frame[17], Frame[18], Frame[19], Frame[20], Frame[21],
+                Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL] | (Dev->RxPhyInfo[IWL_RX_PHY_CHANNEL + 1] << 8),
+                A > B ? A : B);
+    }
+}
+
+/* Returns TRUE when the packet was one of the scan's: SCAN_OFFLOAD_COMPLETE (iwl_periodic_scan_complete, status at payload byte 2), the Rx phy info or the Rx MPDU */
+BOOLEAN
+IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+{
+    if (Packet[5] != 0)
+        return FALSE;
+
+    switch (Packet[4])
+    {
+        case IWL_NTFY_SCAN_OFFLOAD_COMPLETE:
+            if (Length >= 8 + 4)
+            {
+                DPRINT1("IWL7000: scan complete, status %u, EBS status %u\n", Packet[8 + 2], Packet[8 + 3]);
+                InterlockedExchange(&Dev->ScanStatus, Packet[8 + 2]);
+            }
+            return TRUE;
+        case IWL_NTFY_RX_PHY:
+            IwlHandleRxPhy(Dev, Packet, Length);
+            return TRUE;
+        case IWL_NTFY_RX_MPDU:
+            IwlHandleRxMpdu(Dev, Packet, Length);
+            return TRUE;
+    }
+    return FALSE;
 }
