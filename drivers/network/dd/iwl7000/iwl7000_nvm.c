@@ -18,6 +18,8 @@
 #define IWL_NVM_SIZE_MAX            (16 * 512 * sizeof(USHORT))
 #define IWL_NVM_HW_SECTION          0
 #define IWL_NVM_HW_ADDR_WORD        0x15
+#define IWL_NVM_SW_SECTION          1
+#define IWL_NVM_RADIO_CFG_WORD      1
 
 static
 USHORT
@@ -64,7 +66,7 @@ IwlReadNvmSection(IWL_DEVICE *Dev, USHORT Section, PUCHAR Buffer, ULONG BufferSi
         Cmd[6] = (UCHAR)IWL_NVM_CHUNK_SIZE;
         Cmd[7] = (UCHAR)(IWL_NVM_CHUNK_SIZE >> 8);
 
-        Status = IwlSendCommand(Dev, IWL_NVM_ACCESS_CMD, Cmd, sizeof(Cmd),
+        Status = IwlSendCommand(Dev, IWL_NVM_ACCESS_CMD, Cmd, sizeof(Cmd), NULL, 0,
                                 Resp, IWL_NVM_RESP_HEADER_SIZE + IWL_NVM_CHUNK_SIZE, &RespLen);
         if (Status != NDIS_STATUS_SUCCESS)
             break;
@@ -105,9 +107,12 @@ IwlReadNvmSection(IWL_DEVICE *Dev, USHORT Section, PUCHAR Buffer, ULONG BufferSi
     return Status;
 }
 
-/* Reads the HW section; the base MAC address is at word 0x15 of it, bytes swapped within each word */
+/*
+ * Reads the HW section, where the base MAC address is at word 0x15 with the bytes swapped within
+ * each word, and the SW section, which holds the radio configuration.
+ */
 NDIS_STATUS
-IwlReadMacAddress(IWL_DEVICE *Dev)
+IwlReadNvm(IWL_DEVICE *Dev)
 {
     PUCHAR Nvm;
     ULONG Length;
@@ -144,6 +149,24 @@ IwlReadMacAddress(IWL_DEVICE *Dev)
                 DPRINT1("IWL7000: no valid MAC address in the NVM\n");
                 Status = NDIS_STATUS_FAILURE;
             }
+        }
+    }
+
+    /* The SW section holds the radio configuration; its word 1 has the valid chains in bits 8-15 */
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlReadNvmSection(Dev, IWL_NVM_SW_SECTION, Nvm, IWL_NVM_SIZE_MAX, &Length);
+    if (Status == NDIS_STATUS_SUCCESS)
+    {
+        if (Length < (IWL_NVM_RADIO_CFG_WORD + 1) * sizeof(USHORT))
+        {
+            Status = NDIS_STATUS_FAILURE;
+        }
+        else
+        {
+            USHORT RadioCfg = IwlLe16(Nvm + IWL_NVM_RADIO_CFG_WORD * sizeof(USHORT));
+
+            Dev->NvmValidTxAnt = (RadioCfg >> 8) & 0xF;
+            Dev->NvmValidRxAnt = (RadioCfg >> 12) & 0xF;
         }
     }
 

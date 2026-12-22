@@ -10,7 +10,7 @@ add_definitions(
     -DNDIS_MINIPORT_DRIVER
     -DNDIS_LEGACY_DRIVER=1)
 
-add_library(iwl7000 MODULE iwl7000.c iwl7000_fw.c iwl7000_hw.c iwl7000_rx.c iwl7000_tx.c iwl7000_nvm.c iwl7000_load.c iwl7000.rc)
+add_library(iwl7000 MODULE iwl7000.c iwl7000_fw.c iwl7000_hw.c iwl7000_rx.c iwl7000_tx.c iwl7000_nvm.c iwl7000_calib.c iwl7000_load.c iwl7000.rc)
 set_module_type(iwl7000 kernelmodedriver)
 add_importlibs(iwl7000 ndis ntoskrnl hal)
 add_cd_file(TARGET iwl7000 DESTINATION reactos/system32/drivers NO_CAB FOR all)

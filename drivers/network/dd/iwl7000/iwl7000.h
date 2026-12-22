@@ -225,16 +225,17 @@
 #define IWL_FIRST_TB_STRIDE         64
 #define IWL_KW_SIZE                 0x1000
 #define IWL_BC_TABLES_SIZE          0x5000      /* 31 queues * 320 entries * 2 bytes, rounded up */
-#define IWL_CMD_PAYLOAD_MAX         320
-#define IWL_CMD_BUF_SIZE            336         /* 4-byte header + payload, rounded up to 16 */
+#define IWL_CMD_BUF_SIZE            4096        /* one command at a time: header + data, TB 1 is at most 4 KB - 4 */
+#define IWL_CMD_PAYLOAD_MAX         (IWL_CMD_BUF_SIZE - 8)
 
 #define IWL_TX_KW_OFFSET            0
 #define IWL_TX_BC_OFFSET            (IWL_TX_KW_OFFSET + IWL_KW_SIZE)
 #define IWL_TX_TFD_OFFSET           (IWL_TX_BC_OFFSET + IWL_BC_TABLES_SIZE)
 #define IWL_TX_FIRST_TB_OFFSET      (IWL_TX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
 #define IWL_TX_CMD_OFFSET           (IWL_TX_FIRST_TB_OFFSET + IWL_CMD_SLOTS * IWL_FIRST_TB_STRIDE)
-#define IWL_TX_AREA_SIZE            (IWL_TX_CMD_OFFSET + IWL_CMD_SLOTS * IWL_CMD_BUF_SIZE)
+#define IWL_TX_AREA_SIZE            (IWL_TX_CMD_OFFSET + IWL_CMD_BUF_SIZE)
 
+#define IWL_WIDE_ID(Group, Opcode)  (((Group) << 8) | (Opcode))
 #define IWL_CMD_TIMEOUT_MS          2000
 #define IWL_SEQ_RX_FRAME            0x8000      /* set by the firmware on notifications */
 #define IWL_QUEUE_TO_SEQ(Q)         (((Q) & 0x1F) << 8)
@@ -267,11 +268,29 @@ typedef struct _IWL_TX
     /* The one synchronous host command in flight (completed by the Rx DPC) */
     volatile LONG CmdPending;
     volatile LONG CmdDone;
-    UCHAR CmdId;
+    ULONG CmdId;                        /* WIDE_ID: group in bits 8-15, opcode in bits 0-7 */
     PUCHAR CmdResp;
     ULONG CmdRespMax;
     ULONG CmdRespLen;
 } IWL_TX;
+
+/* INIT calibration results, kept to be replayed into the REGULAR image (iwl-phy-db.c) */
+#define IWL_PHY_DB_PAPD_GROUPS      4           /* channel_id_to_papd gives 0 to 3 */
+#define IWL_PHY_DB_TXP_GROUPS       16          /* not taken from Linux, which allocates as many as the firmware reports */
+
+typedef struct _IWL_PHY_DB_ENTRY
+{
+    USHORT Size;
+    PUCHAR Data;
+} IWL_PHY_DB_ENTRY;
+
+typedef struct _IWL_PHY_DB
+{
+    IWL_PHY_DB_ENTRY Cfg;
+    IWL_PHY_DB_ENTRY CalibNch;
+    IWL_PHY_DB_ENTRY Papd[IWL_PHY_DB_PAPD_GROUPS];
+    IWL_PHY_DB_ENTRY Txp[IWL_PHY_DB_TXP_GROUPS];
+} IWL_PHY_DB;
 
 typedef struct _IWL_DEVICE
 {
@@ -287,6 +306,10 @@ typedef struct _IWL_DEVICE
     IWL_RX Rx;
     IWL_TX Tx;
     UCHAR MacAddress[6];
+    ULONG NvmValidTxAnt;                /* from the NVM radio configuration, 0 = not read */
+    ULONG NvmValidRxAnt;
+    volatile LONG InitComplete;         /* INIT_COMPLETE_NOTIF seen */
+    IWL_PHY_DB PhyDb;
 } IWL_DEVICE;
 
 /* iwl7000_load.c */
@@ -302,14 +325,25 @@ VOID IwlEnableInterrupts(IWL_DEVICE *Dev);
 VOID IwlEnableFwLoadInt(IWL_DEVICE *Dev);
 VOID IwlDisableInterrupts(IWL_DEVICE *Dev);
 
+/* iwl7000_calib.c */
+NDIS_STATUS IwlSendBtConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+NDIS_STATUS IwlSendTxAntConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+NDIS_STATUS IwlSendPhyConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, IWL_UCODE_TYPE Image);
+NDIS_STATUS IwlSendDqaEnable(IWL_DEVICE *Dev);
+NDIS_STATUS IwlWaitInitComplete(IWL_DEVICE *Dev);
+NDIS_STATUS IwlPhyDbSend(IWL_DEVICE *Dev);
+VOID IwlPhyDbFree(IWL_DEVICE *Dev);
+VOID IwlCalibHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
+
 /* iwl7000_nvm.c */
-NDIS_STATUS IwlReadMacAddress(IWL_DEVICE *Dev);
+NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
 
 /* iwl7000_tx.c */
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
 VOID IwlTxFree(IWL_DEVICE *Dev);
-NDIS_STATUS IwlSendCommand(IWL_DEVICE *Dev, UCHAR Cmd, const VOID *Data, ULONG Length,
+NDIS_STATUS IwlSendCommand(IWL_DEVICE *Dev, ULONG CmdId, const VOID *Data, ULONG Length,
+                           const VOID *Data2, ULONG Length2,
                            PVOID Response, ULONG ResponseMax, PULONG ResponseLength);
 VOID IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 

@@ -120,54 +120,69 @@ IwlTfdAddTb(PUCHAR Tfd, ULONG Index, ULONGLONG Address, ULONG Length)
 }
 
 /*
- * iwl_pcie_enqueue_hcmd for a legacy command (group 0) whose data is all copied, followed by
- * the wait. The first IWL_FIRST_TB_SIZE bytes of header and data go in a buffer of their own
- * (TB 0), the rest of the command buffer is TB 1. One command at a time; the caller must not
- * touch registers while it waits, because the NIC is held awake by MAC_ACCESS_REQ
- * (apmg_wake_up_wa) until the response has been reclaimed.
+ * iwl_pcie_enqueue_hcmd followed by the wait (a command in a group gets the wide header, as
+ * Linux does with wide_cmd_header set). Header, Data and
+ * Data2 are joined in one staging buffer: the first IWL_FIRST_TB_SIZE bytes are copied to a
+ * buffer of their own (TB 0), the rest of the staging buffer is TB 1. One command at a time;
+ * the caller must not touch registers while it waits, because the NIC is held awake by
+ * MAC_ACCESS_REQ (apmg_wake_up_wa) until the response has been reclaimed.
  */
 NDIS_STATUS
 IwlSendCommand(
     IWL_DEVICE *Dev,
-    UCHAR Cmd,
+    ULONG CmdId,
     const VOID *Data,
     ULONG Length,
+    const VOID *Data2,
+    ULONG Length2,
     PVOID Response,
     ULONG ResponseMax,
     PULONG ResponseLength)
 {
     IWL_TX *Tx = &Dev->Tx;
     ULONG Slot = Tx->WritePtr & (IWL_CMD_SLOTS - 1);
-    ULONG CopySize = 4 + Length;
+    UCHAR Group = (UCHAR)(CmdId >> 8);
+    ULONG HeaderSize = Group ? 8 : 4;
+    ULONG CopySize = HeaderSize + Length + Length2;
     ULONG FirstSize = CopySize < IWL_FIRST_TB_SIZE ? CopySize : IWL_FIRST_TB_SIZE;
-    PUCHAR CmdBuf = (PUCHAR)Tx->Va + IWL_TX_CMD_OFFSET + Slot * IWL_CMD_BUF_SIZE;
+    PUCHAR CmdBuf = (PUCHAR)Tx->Va + IWL_TX_CMD_OFFSET;
     PUCHAR FirstTb = (PUCHAR)Tx->Va + IWL_TX_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE;
     PUCHAR Tfd = (PUCHAR)Tx->Va + IWL_TX_TFD_OFFSET + Tx->WritePtr * IWL_TFD_SIZE;
     ULONGLONG BasePa = Tx->Pa.QuadPart;
     USHORT Sequence = (USHORT)(IWL_QUEUE_TO_SEQ(IWL_CMD_QUEUE) | Tx->WritePtr);
     ULONG Waited;
 
-    if (!Tx->Va || Tx->CmdPending || Length > IWL_CMD_PAYLOAD_MAX)
+    if (!Tx->Va || Tx->CmdPending || Length + Length2 > IWL_CMD_PAYLOAD_MAX)
         return NDIS_STATUS_FAILURE;
 
     /* iwl_pcie_set_cmd_in_flight: keep the NIC awake until the response is in */
     if (!IwlGrabNicAccess(Dev))
         return NDIS_STATUS_FAILURE;
 
-    CmdBuf[0] = Cmd;
-    CmdBuf[1] = 0;
+    CmdBuf[0] = (UCHAR)CmdId;
+    CmdBuf[1] = Group;
     CmdBuf[2] = (UCHAR)Sequence;
     CmdBuf[3] = (UCHAR)(Sequence >> 8);
+    if (Group)
+    {
+        /* iwl_cmd_header_wide: payload length, reserved, version (always 0 here) */
+        CmdBuf[4] = (UCHAR)(Length + Length2);
+        CmdBuf[5] = (UCHAR)((Length + Length2) >> 8);
+        CmdBuf[6] = 0;
+        CmdBuf[7] = (UCHAR)(CmdId >> 16);
+    }
     if (Length)
-        RtlCopyMemory(CmdBuf + 4, Data, Length);
+        RtlCopyMemory(CmdBuf + HeaderSize, Data, Length);
+    if (Length2)
+        RtlCopyMemory(CmdBuf + HeaderSize + Length, Data2, Length2);
 
     RtlCopyMemory(FirstTb, CmdBuf, FirstSize);
     RtlZeroMemory(Tfd, IWL_TFD_SIZE);
     IwlTfdAddTb(Tfd, 0, BasePa + IWL_TX_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE, FirstSize);
     if (CopySize > FirstSize)
-        IwlTfdAddTb(Tfd, 1, BasePa + IWL_TX_CMD_OFFSET + Slot * IWL_CMD_BUF_SIZE + FirstSize, CopySize - FirstSize);
+        IwlTfdAddTb(Tfd, 1, BasePa + IWL_TX_CMD_OFFSET + FirstSize, CopySize - FirstSize);
 
-    Tx->CmdId = Cmd;
+    Tx->CmdId = CmdId & 0xFFFF;
     Tx->CmdResp = Response;
     Tx->CmdRespMax = ResponseMax;
     Tx->CmdRespLen = 0;
@@ -189,7 +204,7 @@ IwlSendCommand(
         NdisMSleep(1000);
     }
 
-    DPRINT1("IWL7000: command 0x%02x timed out\n", Cmd);
+    DPRINT1("IWL7000: command 0x%04lx timed out\n", CmdId);
     InterlockedExchange(&Tx->CmdPending, 0);
     IwlReleaseNicAccess(Dev);
     return NDIS_STATUS_FAILURE;
@@ -209,7 +224,7 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     if (!Tx->CmdPending || (Sequence & IWL_SEQ_RX_FRAME))
         return;
 
-    if (IWL_SEQ_TO_QUEUE(Sequence) != IWL_CMD_QUEUE || Packet[4] != Tx->CmdId || Packet[5] != 0 ||
+    if (IWL_SEQ_TO_QUEUE(Sequence) != IWL_CMD_QUEUE || (ULONG)(Packet[4] | (Packet[5] << 8)) != Tx->CmdId ||
         IWL_SEQ_TO_INDEX(Sequence) != ((Tx->WritePtr - 1) & (IWL_TFD_RING_SIZE - 1)))
     {
         DPRINT1("IWL7000: unexpected command response cmd 0x%02x seq 0x%04x\n", Packet[4], Sequence);

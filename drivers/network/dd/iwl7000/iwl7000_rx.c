@@ -141,7 +141,7 @@ IwlRxFree(IWL_DEVICE *Dev)
     RtlZeroMemory(Rx, sizeof(*Rx));
 }
 
-/* Command responses go to the Tx code; only the ALIVE notification is understood here. */
+/* Command responses go to the Tx code, calibration notifications to the calibration code. */
 static
 VOID
 IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
@@ -150,6 +150,7 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     UCHAR Group = Packet[5];
 
     IwlTxHandleResponse(Dev, Packet, Length);
+    IwlCalibHandleNotification(Dev, Packet, Length);
 
     if (Cmd == IWL_UCODE_ALIVE_NTFY && Group == 0 && Length >= 8 + sizeof(USHORT))
     {

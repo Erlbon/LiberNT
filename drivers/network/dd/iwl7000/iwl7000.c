@@ -62,7 +62,69 @@ IwlReadFirmwareFile(_Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
     return STATUS_SUCCESS;
 }
 
-/* Bring-up probe: INIT image to ALIVE and the NVM read, then the REGULAR image to ALIVE, then tear down. Init still fails on purpose. */
+static
+NDIS_STATUS
+IwlStep(const CHAR *Name, NDIS_STATUS Status)
+{
+    DPRINT1("IWL7000: %s: status 0x%08lx\n", Name, Status);
+    return Status;
+}
+
+/* iwl_run_init_mvm_ucode: INIT image to ALIVE, NVM, antenna and PHY configuration, calibrations */
+static
+NDIS_STATUS
+IwlRunInit(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+{
+    NDIS_STATUS Status;
+
+    InterlockedExchange(&Dev->InitComplete, 0);
+
+    Status = IwlStep("INIT image", IwlStartFirmware(Dev, &Fw->Images[IwlUcodeInit], Fw->PhyConfig));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("NVM", IwlReadNvm(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("IWL7000: MAC %02x:%02x:%02x:%02x:%02x:%02x, NVM chains tx 0x%lx rx 0x%lx\n",
+                Dev->MacAddress[0], Dev->MacAddress[1], Dev->MacAddress[2],
+                Dev->MacAddress[3], Dev->MacAddress[4], Dev->MacAddress[5],
+                Dev->NvmValidTxAnt, Dev->NvmValidRxAnt);
+        Status = IwlStep("TX antenna", IwlSendTxAntConfig(Dev, Fw));
+    }
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("PHY config (INIT)", IwlSendPhyConfig(Dev, Fw, IwlUcodeInit));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("INIT calibrations", IwlWaitInitComplete(Dev));
+
+    IwlStopDevice(Dev);
+    return Status;
+}
+
+/* iwl_mvm_load_rt_fw and the first commands of iwl_mvm_up, up to DQA */
+static
+NDIS_STATUS
+IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+{
+    NDIS_STATUS Status;
+
+    Status = IwlStep("REGULAR image", IwlStartFirmware(Dev, &Fw->Images[IwlUcodeRegular], Fw->PhyConfig));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("TX antenna", IwlSendTxAntConfig(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("PHY DB", IwlPhyDbSend(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("PHY config (REGULAR)", IwlSendPhyConfig(Dev, Fw, IwlUcodeRegular));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("DQA enable", IwlSendDqaEnable(Dev));
+
+    IwlStopDevice(Dev);
+    return Status;
+}
+
+/* Bring-up probe: the INIT run, then the REGULAR run, then tear down. Init still fails on purpose. */
 static
 VOID
 IwlProbeFirmware(IWL_DEVICE *Dev)
@@ -70,7 +132,6 @@ IwlProbeFirmware(IWL_DEVICE *Dev)
     PUCHAR Raw;
     ULONG Length;
     IWL_FIRMWARE *Fw;
-    NDIS_STATUS Status;
 
     if (!NT_SUCCESS(IwlReadFirmwareFile(&Raw, &Length)))
         return;
@@ -88,23 +149,13 @@ IwlProbeFirmware(IWL_DEVICE *Dev)
     }
     else if (IwlInterruptInit(Dev) == NDIS_STATUS_SUCCESS)
     {
-        Status = IwlStartFirmware(Dev, &Fw->Images[IwlUcodeInit], Fw->PhyConfig);
-        DPRINT1("IWL7000: INIT image ucode 0x%08lx: status 0x%08lx\n", Fw->UcodeVersion, Status);
+        DPRINT1("IWL7000: ucode 0x%08lx\n", Fw->UcodeVersion);
 
-        if (Status == NDIS_STATUS_SUCCESS)
-        {
-            Status = IwlReadMacAddress(Dev);
-            DPRINT1("IWL7000: NVM MAC address status 0x%08lx, %02x:%02x:%02x:%02x:%02x:%02x\n", Status,
-                    Dev->MacAddress[0], Dev->MacAddress[1], Dev->MacAddress[2],
-                    Dev->MacAddress[3], Dev->MacAddress[4], Dev->MacAddress[5]);
-        }
-        IwlStopDevice(Dev);
+        /* Unlike Linux, run REGULAR even if INIT failed, so a test boot shows both results */
+        IwlRunInit(Dev, Fw);
+        IwlRunRegular(Dev, Fw);
 
-        /* The INIT image only reads the NVM and calibrates (not ported yet); the REGULAR image follows */
-        Status = IwlStartFirmware(Dev, &Fw->Images[IwlUcodeRegular], Fw->PhyConfig);
-        DPRINT1("IWL7000: REGULAR image: status 0x%08lx\n", Status);
-
-        IwlStopDevice(Dev);
+        IwlPhyDbFree(Dev);
         IwlRxFree(Dev);
         IwlTxFree(Dev);
         IwlInterruptFree(Dev);
