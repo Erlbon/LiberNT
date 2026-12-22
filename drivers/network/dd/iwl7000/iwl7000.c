@@ -121,6 +121,10 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("DQA enable", IwlSendDqaEnable(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("aux station", IwlAddAuxSta(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("device power", IwlSendDevicePower(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
 
     IwlStopDevice(Dev);
     return Status;

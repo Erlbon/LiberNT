@@ -216,6 +216,7 @@
  * the slot being (write pointer & 31), as in the Linux driver.
  */
 #define IWL_NUM_OF_QUEUES           31
+#define IWL_NVM_NUM_CHANNELS        39          /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
 #define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
@@ -312,6 +313,8 @@ typedef struct _IWL_DEVICE
     UCHAR MacAddress[6];
     ULONG NvmValidTxAnt;                /* from the NVM radio configuration, 0 = not read */
     ULONG NvmValidRxAnt;
+    USHORT Mcc;                         /* country code from the firmware, two ASCII letters */
+    USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS];  /* NVM_CHANNEL_* flags in iwl_nvm_channels order */
     volatile LONG InitComplete;         /* INIT_COMPLETE_NOTIF seen */
     IWL_PHY_DB PhyDb;
 } IWL_DEVICE;
@@ -347,6 +350,8 @@ NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxEnableAuxQueue(IWL_DEVICE *Dev);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
+NDIS_STATUS IwlSendDevicePower(IWL_DEVICE *Dev);
+NDIS_STATUS IwlInitMcc(IWL_DEVICE *Dev);
 VOID IwlTxFree(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendCommand(IWL_DEVICE *Dev, ULONG CmdId, const VOID *Data, ULONG Length,
                            const VOID *Data2, ULONG Length2,
