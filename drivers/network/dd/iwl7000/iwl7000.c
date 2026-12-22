@@ -94,6 +94,7 @@ IwlProbeFirmware(IWL_DEVICE *Dev)
         IwlDisableInterrupts(Dev);
         IwlApmStop(Dev);
         IwlRxFree(Dev);
+        IwlTxFree(Dev);
         IwlInterruptFree(Dev);
     }
 

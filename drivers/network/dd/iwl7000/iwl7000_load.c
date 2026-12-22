@@ -167,8 +167,8 @@ IwlLoadGivenUcode(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image)
 /*
  * iwl_trans_pcie_start_fw (gen1, family < 8000) followed by iwl_mvm_load_ucode_wait_alive's wait.
  * The caller has registered the interrupt (IwlInterruptInit). RF-kill is not consulted: Linux
- * ignores it for the INIT image, which is the first one this driver runs. Tx queues are not set
- * up; the ALIVE notification arrives through the Rx ring.
+ * ignores it for the INIT image, which is the first one this driver runs. The ALIVE
+ * notification arrives through the Rx ring; on success the command queue is running (iwl_trans_fw_alive).
  */
 NDIS_STATUS
 IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig)
@@ -187,7 +187,7 @@ IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig)
     IwlWrite32(Dev, IWL_CSR_UCODE_DRV_GP1_CLR, IWL_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
     IwlWrite32(Dev, IWL_CSR_INT, 0xFFFFFFFF);
 
-    /* iwl_pcie_nic_init, without the Tx queues */
+    /* iwl_pcie_nic_init */
     Status = IwlApmInit(Dev);
     if (Status != NDIS_STATUS_SUCCESS)
         return Status;
@@ -197,6 +197,10 @@ IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig)
     IwlNicConfig(Dev, PhyConfig);
 
     Status = IwlRxInit(Dev);
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+
+    Status = IwlTxInit(Dev);
     if (Status != NDIS_STATUS_SUCCESS)
         return Status;
 
@@ -222,7 +226,7 @@ IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig)
                 DPRINT1("IWL7000: firmware reports ALIVE status 0x%04lx, not valid\n", (ULONG)Dev->AliveStatus);
                 return NDIS_STATUS_FAILURE;
             }
-            return NDIS_STATUS_SUCCESS;
+            return IwlTxStart(Dev);
         }
         NdisMSleep(1000);
     }

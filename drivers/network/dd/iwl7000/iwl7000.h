@@ -177,6 +177,63 @@
 #define IWL_FH_RSCSR_FRAME_INVALID  0x55550000
 #define IWL_FH_RSCSR_FRAME_ALIGN    0x40
 
+/* Memory access through the HBUS target window (iwl-csr.h) */
+#define IWL_HBUS_TARG_MEM_WADDR     (IWL_HBUS_BASE + 0x010)
+#define IWL_HBUS_TARG_MEM_WDAT      (IWL_HBUS_BASE + 0x018)
+
+/* Tx flow handler and scheduler (iwl-fh.h, iwl-prph.h, iwl-scd.h) */
+#define IWL_FH_KW_MEM_ADDR_REG      (IWL_FH_MEM_LOWER_BOUND + 0x97C)
+#define IWL_FH_MEM_CBBC_0_15_LOWER_BOUND    (IWL_FH_MEM_LOWER_BOUND + 0x9D0)
+#define IWL_FH_TCSR_CHNL_NUM        8
+#define IWL_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE 0x00000008
+#define IWL_FH_TX_CHICKEN_BITS_REG  (IWL_FH_MEM_LOWER_BOUND + 0xE98)
+#define IWL_FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN    0x00000002
+#define IWL_SCD_BASE                0xA02C00
+#define IWL_SCD_SRAM_BASE_ADDR      (IWL_SCD_BASE + 0x0)
+#define IWL_SCD_DRAM_BASE_ADDR      (IWL_SCD_BASE + 0x8)
+#define IWL_SCD_TXFACT              (IWL_SCD_BASE + 0x10)
+#define IWL_SCD_AGGR_SEL            (IWL_SCD_BASE + 0x248)
+#define IWL_SCD_GP_CTRL             (IWL_SCD_BASE + 0x1A8)
+#define IWL_SCD_EN_CTRL             (IWL_SCD_BASE + 0x254)
+#define IWL_SCD_GP_CTRL_ENABLE_31_QUEUES    0x00000001
+#define IWL_SCD_GP_CTRL_AUTO_ACTIVE_MODE    0x00040000
+#define IWL_SCD_QUEUE_RDPTR(Q)      (IWL_SCD_BASE + 0x68 + (Q) * 4)
+#define IWL_SCD_QUEUE_STATUS_BITS(Q)    (IWL_SCD_BASE + 0x10C + (Q) * 4)
+#define IWL_SCD_CONTEXT_MEM_LOWER_BOUND 0x600
+#define IWL_SCD_CONTEXT_QUEUE_OFFSET(Q) (IWL_SCD_CONTEXT_MEM_LOWER_BOUND + (Q) * 8)
+#define IWL_SCD_TRANS_TBL_OFFSET_QUEUE(Q)   ((0x7E0 + (Q) * 2) & 0xFFFC)
+#define IWL_SCD_QUEUE_STTS_REG_POS_TXF      0
+#define IWL_SCD_QUEUE_STTS_REG_POS_ACTIVE   3
+#define IWL_SCD_QUEUE_STTS_REG_POS_WSL      4
+#define IWL_SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN   19
+#define IWL_SCD_QUEUE_STTS_REG_MSK          0x017F0000
+#define IWL_SCD_WIN_AND_FRAME_LIMIT         ((64) | (64 << 16))
+
+/*
+ * Tx queues. Only the host command queue exists at this milestone: DQA queue 0 on FIFO 7
+ * (fw/api/txq.h). The queue is a ring of 256 TFDs of which the 32 command slots are used,
+ * the slot being (write pointer & 31), as in the Linux driver.
+ */
+#define IWL_NUM_OF_QUEUES           31
+#define IWL_CMD_QUEUE               0
+#define IWL_CMD_FIFO                7
+#define IWL_TFD_RING_SIZE           256
+#define IWL_TFD_SIZE                128
+#define IWL_CMD_SLOTS               32
+#define IWL_FIRST_TB_SIZE           20
+#define IWL_FIRST_TB_STRIDE         64
+#define IWL_KW_SIZE                 0x1000
+#define IWL_BC_TABLES_SIZE          0x5000      /* 31 queues * 320 entries * 2 bytes, rounded up */
+#define IWL_CMD_PAYLOAD_MAX         320
+#define IWL_CMD_BUF_SIZE            336         /* 4-byte header + payload, rounded up to 16 */
+
+#define IWL_TX_KW_OFFSET            0
+#define IWL_TX_BC_OFFSET            (IWL_TX_KW_OFFSET + IWL_KW_SIZE)
+#define IWL_TX_TFD_OFFSET           (IWL_TX_BC_OFFSET + IWL_BC_TABLES_SIZE)
+#define IWL_TX_FIRST_TB_OFFSET      (IWL_TX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
+#define IWL_TX_CMD_OFFSET           (IWL_TX_FIRST_TB_OFFSET + IWL_CMD_SLOTS * IWL_FIRST_TB_STRIDE)
+#define IWL_TX_AREA_SIZE            (IWL_TX_CMD_OFFSET + IWL_CMD_SLOTS * IWL_CMD_BUF_SIZE)
+
 #define IWL_UCODE_ALIVE_NTFY        0x1
 #define IWL_ALIVE_STATUS_ERR        0xDEAD
 #define IWL_ALIVE_STATUS_OK         0xCAFE
@@ -192,6 +249,15 @@ typedef struct _IWL_RX
     ULONG Write;
 } IWL_RX;
 
+typedef struct _IWL_TX
+{
+    PVOID Va;                           /* one shared block, laid out as the IWL_TX_*_OFFSET values */
+    NDIS_PHYSICAL_ADDRESS Pa;
+    ULONG WritePtr;
+    ULONG ReadPtr;
+    ULONG ScdBase;                      /* scheduler SRAM base, valid once the firmware is ALIVE */
+} IWL_TX;
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
@@ -204,6 +270,7 @@ typedef struct _IWL_DEVICE
     volatile LONG FhTxDone;
     volatile LONG AliveStatus;          /* 0 = none yet, else the status word of the ALIVE notification */
     IWL_RX Rx;
+    IWL_TX Tx;
 } IWL_DEVICE;
 
 /* iwl7000_load.c */
@@ -218,7 +285,14 @@ VOID IwlEnableInterrupts(IWL_DEVICE *Dev);
 VOID IwlEnableFwLoadInt(IWL_DEVICE *Dev);
 VOID IwlDisableInterrupts(IWL_DEVICE *Dev);
 
+/* iwl7000_tx.c */
+NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
+NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
+VOID IwlTxFree(IWL_DEVICE *Dev);
+
 /* iwl7000_hw.c */
+VOID IwlWriteMem32(IWL_DEVICE *Dev, ULONG Addr, ULONG Value);
+VOID IwlZeroMem(IWL_DEVICE *Dev, ULONG Addr, ULONG Dwords);
 ULONG IwlRead32(IWL_DEVICE *Dev, ULONG Reg);
 VOID IwlWrite32(IWL_DEVICE *Dev, ULONG Reg, ULONG Value);
 VOID IwlSetBit(IWL_DEVICE *Dev, ULONG Reg, ULONG Mask);

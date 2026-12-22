@@ -122,6 +122,33 @@ IwlWritePrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Value)
     IwlReleaseNicAccess(Dev);
 }
 
+/* iwl_trans_write_mem for one dword */
+VOID
+IwlWriteMem32(IWL_DEVICE *Dev, ULONG Addr, ULONG Value)
+{
+    if (!IwlGrabNicAccess(Dev))
+        return;
+
+    IwlWrite32(Dev, IWL_HBUS_TARG_MEM_WADDR, Addr);
+    IwlWrite32(Dev, IWL_HBUS_TARG_MEM_WDAT, Value);
+    IwlReleaseNicAccess(Dev);
+}
+
+/* iwl_trans_write_mem with a NULL buffer */
+VOID
+IwlZeroMem(IWL_DEVICE *Dev, ULONG Addr, ULONG Dwords)
+{
+    ULONG i;
+
+    if (!IwlGrabNicAccess(Dev))
+        return;
+
+    IwlWrite32(Dev, IWL_HBUS_TARG_MEM_WADDR, Addr);
+    for (i = 0; i < Dwords; i++)
+        IwlWrite32(Dev, IWL_HBUS_TARG_MEM_WDAT, 0);
+    IwlReleaseNicAccess(Dev);
+}
+
 /* New value is (old & Mask) | Value, as iwl_trans_set_bits_mask_prph. */
 VOID
 IwlSetBitsMaskPrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Value, ULONG Mask)
