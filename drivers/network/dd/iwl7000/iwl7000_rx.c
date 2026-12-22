@@ -141,13 +141,15 @@ IwlRxFree(IWL_DEVICE *Dev)
     RtlZeroMemory(Rx, sizeof(*Rx));
 }
 
-/* Only the ALIVE notification is understood at this milestone. */
+/* Command responses go to the Tx code; only the ALIVE notification is understood here. */
 static
 VOID
 IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 {
     UCHAR Cmd = Packet[4];
     UCHAR Group = Packet[5];
+
+    IwlTxHandleResponse(Dev, Packet, Length);
 
     if (Cmd == IWL_UCODE_ALIVE_NTFY && Group == 0 && Length >= 8 + sizeof(USHORT))
     {

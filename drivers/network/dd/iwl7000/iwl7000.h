@@ -234,6 +234,12 @@
 #define IWL_TX_CMD_OFFSET           (IWL_TX_FIRST_TB_OFFSET + IWL_CMD_SLOTS * IWL_FIRST_TB_STRIDE)
 #define IWL_TX_AREA_SIZE            (IWL_TX_CMD_OFFSET + IWL_CMD_SLOTS * IWL_CMD_BUF_SIZE)
 
+#define IWL_CMD_TIMEOUT_MS          2000
+#define IWL_SEQ_RX_FRAME            0x8000      /* set by the firmware on notifications */
+#define IWL_QUEUE_TO_SEQ(Q)         (((Q) & 0x1F) << 8)
+#define IWL_SEQ_TO_QUEUE(S)         (((S) >> 8) & 0x1F)
+#define IWL_SEQ_TO_INDEX(S)         ((S) & 0xFF)
+
 #define IWL_UCODE_ALIVE_NTFY        0x1
 #define IWL_ALIVE_STATUS_ERR        0xDEAD
 #define IWL_ALIVE_STATUS_OK         0xCAFE
@@ -256,6 +262,14 @@ typedef struct _IWL_TX
     ULONG WritePtr;
     ULONG ReadPtr;
     ULONG ScdBase;                      /* scheduler SRAM base, valid once the firmware is ALIVE */
+
+    /* The one synchronous host command in flight (completed by the Rx DPC) */
+    volatile LONG CmdPending;
+    volatile LONG CmdDone;
+    UCHAR CmdId;
+    PUCHAR CmdResp;
+    ULONG CmdRespMax;
+    ULONG CmdRespLen;
 } IWL_TX;
 
 typedef struct _IWL_DEVICE
@@ -289,6 +303,9 @@ VOID IwlDisableInterrupts(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
 VOID IwlTxFree(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSendCommand(IWL_DEVICE *Dev, UCHAR Cmd, const VOID *Data, ULONG Length,
+                           PVOID Response, ULONG ResponseMax, PULONG ResponseLength);
+VOID IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 
 /* iwl7000_hw.c */
 VOID IwlWriteMem32(IWL_DEVICE *Dev, ULONG Addr, ULONG Value);

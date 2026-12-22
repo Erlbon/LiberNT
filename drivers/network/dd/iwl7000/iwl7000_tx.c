@@ -105,6 +105,130 @@ IwlTxStart(IWL_DEVICE *Dev)
     return NDIS_STATUS_SUCCESS;
 }
 
+/* iwl_pcie_txq_build_tfd + iwl_pcie_gen1_tfd_set_tb: TB i is at byte 4 + 6 * i, the TFD is 128 bytes */
+static
+VOID
+IwlTfdAddTb(PUCHAR Tfd, ULONG Index, ULONGLONG Address, ULONG Length)
+{
+    PUCHAR Tb = Tfd + 4 + 6 * Index;
+    USHORT HiAndLength = (USHORT)((Length << 4) | (ULONG)((Address >> 32) & 0xF));
+    ULONG Lo = (ULONG)Address;
+
+    RtlCopyMemory(Tb, &Lo, sizeof(ULONG));
+    RtlCopyMemory(Tb + 4, &HiAndLength, sizeof(USHORT));
+    Tfd[3] = (UCHAR)(Index + 1);
+}
+
+/*
+ * iwl_pcie_enqueue_hcmd for a legacy command (group 0) whose data is all copied, followed by
+ * the wait. The first IWL_FIRST_TB_SIZE bytes of header and data go in a buffer of their own
+ * (TB 0), the rest of the command buffer is TB 1. One command at a time; the caller must not
+ * touch registers while it waits, because the NIC is held awake by MAC_ACCESS_REQ
+ * (apmg_wake_up_wa) until the response has been reclaimed.
+ */
+NDIS_STATUS
+IwlSendCommand(
+    IWL_DEVICE *Dev,
+    UCHAR Cmd,
+    const VOID *Data,
+    ULONG Length,
+    PVOID Response,
+    ULONG ResponseMax,
+    PULONG ResponseLength)
+{
+    IWL_TX *Tx = &Dev->Tx;
+    ULONG Slot = Tx->WritePtr & (IWL_CMD_SLOTS - 1);
+    ULONG CopySize = 4 + Length;
+    ULONG FirstSize = CopySize < IWL_FIRST_TB_SIZE ? CopySize : IWL_FIRST_TB_SIZE;
+    PUCHAR CmdBuf = (PUCHAR)Tx->Va + IWL_TX_CMD_OFFSET + Slot * IWL_CMD_BUF_SIZE;
+    PUCHAR FirstTb = (PUCHAR)Tx->Va + IWL_TX_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE;
+    PUCHAR Tfd = (PUCHAR)Tx->Va + IWL_TX_TFD_OFFSET + Tx->WritePtr * IWL_TFD_SIZE;
+    ULONGLONG BasePa = Tx->Pa.QuadPart;
+    USHORT Sequence = (USHORT)(IWL_QUEUE_TO_SEQ(IWL_CMD_QUEUE) | Tx->WritePtr);
+    ULONG Waited;
+
+    if (!Tx->Va || Tx->CmdPending || Length > IWL_CMD_PAYLOAD_MAX)
+        return NDIS_STATUS_FAILURE;
+
+    /* iwl_pcie_set_cmd_in_flight: keep the NIC awake until the response is in */
+    if (!IwlGrabNicAccess(Dev))
+        return NDIS_STATUS_FAILURE;
+
+    CmdBuf[0] = Cmd;
+    CmdBuf[1] = 0;
+    CmdBuf[2] = (UCHAR)Sequence;
+    CmdBuf[3] = (UCHAR)(Sequence >> 8);
+    if (Length)
+        RtlCopyMemory(CmdBuf + 4, Data, Length);
+
+    RtlCopyMemory(FirstTb, CmdBuf, FirstSize);
+    RtlZeroMemory(Tfd, IWL_TFD_SIZE);
+    IwlTfdAddTb(Tfd, 0, BasePa + IWL_TX_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE, FirstSize);
+    if (CopySize > FirstSize)
+        IwlTfdAddTb(Tfd, 1, BasePa + IWL_TX_CMD_OFFSET + Slot * IWL_CMD_BUF_SIZE + FirstSize, CopySize - FirstSize);
+
+    Tx->CmdId = Cmd;
+    Tx->CmdResp = Response;
+    Tx->CmdRespMax = ResponseMax;
+    Tx->CmdRespLen = 0;
+    InterlockedExchange(&Tx->CmdDone, 0);
+    InterlockedExchange(&Tx->CmdPending, 1);
+
+    Tx->WritePtr = (Tx->WritePtr + 1) & (IWL_TFD_RING_SIZE - 1);
+    KeMemoryBarrier();
+    IwlWrite32(Dev, IWL_HBUS_TARG_WRPTR, Tx->WritePtr | (IWL_CMD_QUEUE << 8));
+
+    for (Waited = 0; Waited < IWL_CMD_TIMEOUT_MS; Waited++)
+    {
+        if (Tx->CmdDone)
+        {
+            if (ResponseLength)
+                *ResponseLength = Tx->CmdRespLen;
+            return NDIS_STATUS_SUCCESS;
+        }
+        NdisMSleep(1000);
+    }
+
+    DPRINT1("IWL7000: command 0x%02x timed out\n", Cmd);
+    InterlockedExchange(&Tx->CmdPending, 0);
+    IwlReleaseNicAccess(Dev);
+    return NDIS_STATUS_FAILURE;
+}
+
+/*
+ * iwl_pcie_hcmd_complete, called from the Rx DPC for every packet: a packet that is not a
+ * firmware notification and matches the command in flight is its response.
+ */
+VOID
+IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+{
+    IWL_TX *Tx = &Dev->Tx;
+    USHORT Sequence = (USHORT)(Packet[6] | (Packet[7] << 8));
+    ULONG PayloadLength;
+
+    if (!Tx->CmdPending || (Sequence & IWL_SEQ_RX_FRAME))
+        return;
+
+    if (IWL_SEQ_TO_QUEUE(Sequence) != IWL_CMD_QUEUE || Packet[4] != Tx->CmdId || Packet[5] != 0 ||
+        IWL_SEQ_TO_INDEX(Sequence) != ((Tx->WritePtr - 1) & (IWL_TFD_RING_SIZE - 1)))
+    {
+        DPRINT1("IWL7000: unexpected command response cmd 0x%02x seq 0x%04x\n", Packet[4], Sequence);
+        return;
+    }
+
+    PayloadLength = Length - 8;
+    if (Tx->CmdResp)
+    {
+        Tx->CmdRespLen = PayloadLength < Tx->CmdRespMax ? PayloadLength : Tx->CmdRespMax;
+        RtlCopyMemory(Tx->CmdResp, Packet + 8, Tx->CmdRespLen);
+    }
+
+    Tx->ReadPtr = Tx->WritePtr;
+    IwlReleaseNicAccess(Dev);
+    InterlockedExchange(&Tx->CmdPending, 0);
+    InterlockedExchange(&Tx->CmdDone, 1);
+}
+
 VOID
 IwlTxFree(IWL_DEVICE *Dev)
 {
