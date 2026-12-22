@@ -219,7 +219,8 @@
 #define IWL_NUM_OF_QUEUES           31
 #define IWL_RX_PHY_INFO_SIZE        68          /* struct iwl_rx_phy_info */
 #define IWL_AUX_STA_ID              0          /* the first free station id, which is what Linux picks on a fresh firmware */
-#define IWL_NVM_NUM_CHANNELS        39          /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
+#define IWL_AP_STA_ID               1           /* the AP, next after the aux station */
+#define IWL_NVM_NUM_CHANNELS        39         /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
 #define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
@@ -364,6 +365,18 @@ typedef struct _IWL_BSS
     UCHAR Ies[IWL_MAX_BSS_IES];
 } IWL_BSS;
 
+/* What the firmware needs to treat the MAC as associated (struct iwl_mac_data_sta); the timing comes from the AP's beacon */
+typedef struct _IWL_MAC_ASSOC
+{
+    ULONG Aid;
+    ULONG BeaconInterval;               /* TU */
+    ULONG DtimPeriod;
+    ULONG ListenInterval;
+    ULONGLONG DtimTsf;                  /* the beacon's TSF plus DTIM count times beacon interval, in microseconds */
+    ULONG DtimTime;                     /* the same instant on the device clock */
+    ULONG BeaconArriveTime;             /* device clock when the beacon arrived */
+} IWL_MAC_ASSOC;
+
 typedef struct _IWL_DEVICE
 {
     NDIS_HANDLE AdapterHandle;
@@ -456,6 +469,8 @@ NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR 
 VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSetMacContext(IWL_DEVICE *Dev, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc);
+NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);
 NDIS_STATUS IwlAddBinding(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendMacPower(IWL_DEVICE *Dev);

@@ -75,25 +75,71 @@ IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 #define IWL_MAC_FILTER_ACCEPT_GRP   (1 << 2)
 #define IWL_MAC_FILTER_IN_BEACON    (1 << 6)
 
+#define IWL_MAC_ACTION_MODIFY       2
+#define IWL_MAC_DATA_STA            100     /* struct iwl_mac_data_sta follows the QoS block */
+
 /*
- * iwl_mvm_mac_ctxt_add for an unassociated station: MAC id 0, color 0, TSF A, broadcast BSSID.
- * Linux does this in add_interface before any scan. The ACK rate masks are what
- * iwl_mvm_ack_rates gives when no basic rate is set (1/2/5.5/11 and 6/12/24 Mbps); the QoS block
- * stays zero as it is before mac80211 sets the queue parameters.
+ * iwl_mvm_mac_ctxt_cmd_sta: MAC id 0, color 0, TSF A. Bssid NULL is the broadcast BSSID of an
+ * unattached station (Linux's add_interface, before any scan); Assoc NULL is "not associated",
+ * which lets foreign beacons through to the host. The ACK rate masks are what iwl_mvm_ack_rates
+ * gives when no basic rate is set (1/2/5.5/11 and 6/12/24 Mbps); the QoS block, protection and
+ * preamble flags stay zero, as they are before mac80211 sets them.
  */
+VOID
+IwlBuildMacContextCmd(PUCHAR Cmd, const IWL_DEVICE *Dev, ULONG Action, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc)
+{
+    ULONG Filter = IWL_MAC_FILTER_ACCEPT_GRP;
+
+    RtlZeroMemory(Cmd, IWL_MAC_CMD_SIZE);
+    IwlPut32(Cmd + 4, Action);
+    IwlPut32(Cmd + 8, IWL_MAC_TYPE_BSS_STA);
+    RtlCopyMemory(Cmd + 16, Dev->MacAddress, 6);
+    if (Bssid)
+        RtlCopyMemory(Cmd + 24, Bssid, 6);
+    else
+        RtlFillMemory(Cmd + 24, 6, 0xFF);
+    IwlPut32(Cmd + 32, IWL_MAC_CCK_RATES);
+    IwlPut32(Cmd + 36, IWL_MAC_OFDM_RATES);
+
+    if (Assoc)
+    {
+        IwlPut32(Cmd + IWL_MAC_DATA_STA, 1);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 4, Assoc->DtimTime);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 8, (ULONG)Assoc->DtimTsf);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 12, (ULONG)(Assoc->DtimTsf >> 32));
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 16, Assoc->BeaconInterval);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 24, Assoc->BeaconInterval * Assoc->DtimPeriod);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 32, Assoc->ListenInterval);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 36, Assoc->Aid);
+        IwlPut32(Cmd + IWL_MAC_DATA_STA + 40, Assoc->BeaconArriveTime);
+    }
+    else
+        Filter |= IWL_MAC_FILTER_IN_BEACON;
+    IwlPut32(Cmd + 52, Filter);
+}
+
 NDIS_STATUS
 IwlAddMacContext(IWL_DEVICE *Dev)
 {
-    UCHAR Cmd[IWL_MAC_CMD_SIZE] = {0};
+    UCHAR Cmd[IWL_MAC_CMD_SIZE];
 
-    IwlPut32(Cmd + 4, IWL_MAC_ACTION_ADD);
-    IwlPut32(Cmd + 8, IWL_MAC_TYPE_BSS_STA);
-    RtlCopyMemory(Cmd + 16, Dev->MacAddress, 6);
-    RtlFillMemory(Cmd + 24, 6, 0xFF);
-    IwlPut32(Cmd + 32, IWL_MAC_CCK_RATES);
-    IwlPut32(Cmd + 36, IWL_MAC_OFDM_RATES);
-    IwlPut32(Cmd + 52, IWL_MAC_FILTER_ACCEPT_GRP | IWL_MAC_FILTER_IN_BEACON);
+    IwlBuildMacContextCmd(Cmd, Dev, IWL_MAC_ACTION_ADD, NULL, NULL);
+    return IwlSendCommand(Dev, IWL_MAC_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+}
 
+/*
+ * iwl_mvm_mac_ctxt_changed for a BSSID change (Assoc NULL, at authentication) or for the
+ * association (Assoc filled in from the AP's beacon, so the firmware knows the DTIM timing).
+ * Needs the binding.
+ */
+NDIS_STATUS
+IwlSetMacContext(IWL_DEVICE *Dev, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc)
+{
+    UCHAR Cmd[IWL_MAC_CMD_SIZE];
+
+    if (!Dev->BindingAdded)
+        return NDIS_STATUS_NOT_SUPPORTED;
+    IwlBuildMacContextCmd(Cmd, Dev, IWL_MAC_ACTION_MODIFY, Bssid, Assoc);
     return IwlSendCommand(Dev, IWL_MAC_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
 }
 
@@ -224,4 +270,60 @@ IwlAddBinding(IWL_DEVICE *Dev)
     }
     Dev->BindingAdded = TRUE;
     return NDIS_STATUS_SUCCESS;
+}
+
+#define IWL_STA_FLG_RTS_MIMO_PROT   (1 << 17)
+#define IWL_STA_FLG_FAT_EN_MSK      (3 << 26)
+#define IWL_STA_FLG_MIMO_EN_MSK     (3 << 28)
+#define IWL_ADD_STA_ADDR            8
+#define IWL_ADD_STA_FLAGS_MSK       24
+#define IWL_ADD_STA_ASSOC_ID        36
+
+/*
+ * iwl_mvm_sta_send_to_fw for the AP, a station without HT: MAC id 0 color 0 (so mac_id_n_color is
+ * 0), one spatial stream (MIMO_EN_SISO is 0), 20 MHz without FAT; of Linux's flags only the three
+ * fields it always masks are given, so the aggregation size and density stay untouched. Aid is 0
+ * until the station is associated. Returns the command size.
+ */
+ULONG
+IwlBuildApStaCmd(PUCHAR Cmd, const IWL_FIRMWARE *Fw, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update)
+{
+    ULONG Size = IWL_FW_HAS_BIT(Fw->Api, IWL_UCODE_TLV_API_STA_TYPE) ? IWL_ADD_STA_CMD_SIZE : IWL_ADD_STA_CMD_V7_SIZE;
+    ULONG QueueMask = 1 << IWL_BSS_QUEUE;
+
+    RtlZeroMemory(Cmd, IWL_ADD_STA_CMD_SIZE);
+    Cmd[0] = Update ? 1 : 0;
+    RtlCopyMemory(Cmd + IWL_ADD_STA_ADDR, Bssid, 6);
+    Cmd[IWL_ADD_STA_STA_ID] = IWL_AP_STA_ID;
+    IwlPut32(Cmd + IWL_ADD_STA_FLAGS_MSK, IWL_STA_FLG_FAT_EN_MSK | IWL_STA_FLG_MIMO_EN_MSK | IWL_STA_FLG_RTS_MIMO_PROT);
+    IwlPut16(Cmd + IWL_ADD_STA_ASSOC_ID, (USHORT)Aid);
+    IwlPut32(Cmd + IWL_ADD_STA_TFD_MSK, QueueMask);
+    return Size;
+}
+
+/*
+ * iwl_mvm_add_sta then the DQA enable of the client queue: at authentication Aid is 0 and the
+ * station is added (Update FALSE) and queue 4 is enabled for it; at association the same command
+ * goes again as a modify with the association id.
+ */
+NDIS_STATUS
+IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update)
+{
+    UCHAR Cmd[IWL_ADD_STA_CMD_SIZE];
+    ULONG Status = 0;
+    ULONG StatusLength = 0;
+    ULONG Size = IwlBuildApStaCmd(Cmd, Dev->Fw, Bssid, Aid, Update);
+    NDIS_STATUS NdisStatus;
+
+    NdisStatus = IwlSendCommand(Dev, IWL_ADD_STA_CMD, Cmd, Size, NULL, 0, &Status, sizeof(Status), &StatusLength);
+    if (NdisStatus != NDIS_STATUS_SUCCESS)
+        return NdisStatus;
+    if (StatusLength < sizeof(Status) || (Status & IWL_ADD_STA_STATUS_MASK) != IWL_ADD_STA_SUCCESS)
+    {
+        DPRINT1("IWL7000: ADD_STA for the AP failed, status 0x%08lx\n", Status);
+        return NDIS_STATUS_FAILURE;
+    }
+    if (Update)
+        return NDIS_STATUS_SUCCESS;
+    return IwlTxEnableQueue(Dev, IWL_BSS_QUEUE, IWL_BSS_FIFO, IWL_AP_STA_ID, IWL_MAX_TID_COUNT);
 }
