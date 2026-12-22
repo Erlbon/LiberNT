@@ -53,6 +53,7 @@ typedef struct _IWL_FW_IMAGE
 
 /* API flag n (IWL_UCODE_TLV_API_*) is bit (n % 32) of Api[n / 32] */
 #define IWL_UCODE_TLV_API_STA_TYPE          30
+#define IWL_UCODE_TLV_API_BEACON_FILTER_V4  47
 #define IWL_FW_HAS_BIT(Words, Bit)          ((((Words)[(Bit) / 32]) >> ((Bit) % 32)) & 1)
 
 #define IWL_FW_PHY_CFG_TX_CHAIN_POS 16

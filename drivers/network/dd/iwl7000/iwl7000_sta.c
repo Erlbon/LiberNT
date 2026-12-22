@@ -104,7 +104,8 @@ IwlAddMacContext(IWL_DEVICE *Dev)
 #define IWL_MAC_PM_SAVE_ENA         0x0001
 #define IWL_MAC_PM_KEEP_ALIVE_SEC   25
 #define IWL_REPLY_BEACON_FILTERING  0xD2
-#define IWL_BEACON_FILTER_CMD_SIZE  60
+#define IWL_BEACON_FILTER_CMD_SIZE      60
+#define IWL_BEACON_FILTER_CMD_SIZE_V3   44      /* up to bf_threshold_absolute_low: what a firmware without API_BEACON_FILTER_V4 takes */
 
 /*
  * iwl_mvm_power_update_mac for an unassociated station (struct iwl_mac_power_cmd_v2): power save
@@ -122,11 +123,13 @@ IwlSendMacPower(IWL_DEVICE *Dev)
     return IwlSendCommand(Dev, IWL_MAC_PM_POWER_TABLE, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
 }
 
-/* iwl_mvm_disable_beacon_filter: an all-zero struct iwl_beacon_filter_cmd */
+/* iwl_mvm_disable_beacon_filter: an all-zero struct iwl_beacon_filter_cmd, cut as iwl_mvm_beacon_filter_send_cmd cuts it */
 NDIS_STATUS
-IwlDisableBeaconFilter(IWL_DEVICE *Dev)
+IwlDisableBeaconFilter(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 {
     UCHAR Cmd[IWL_BEACON_FILTER_CMD_SIZE] = {0};
+    ULONG Size = IWL_FW_HAS_BIT(Fw->Api, IWL_UCODE_TLV_API_BEACON_FILTER_V4) ?
+                 IWL_BEACON_FILTER_CMD_SIZE : IWL_BEACON_FILTER_CMD_SIZE_V3;
 
-    return IwlSendCommand(Dev, IWL_REPLY_BEACON_FILTERING, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+    return IwlSendCommand(Dev, IWL_REPLY_BEACON_FILTERING, Cmd, Size, NULL, 0, NULL, 0, NULL);
 }

@@ -87,8 +87,9 @@ IwlSendTxAntConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 }
 
 /*
- * iwl_send_phy_cfg_cmd, version 1 of the command. The firmware file has no command version
- * list, which Linux would consult; a PHY_CONFIGURATION version 3 firmware is not handled.
+ * iwl_send_phy_cfg_cmd, version 1 of the command. The firmware file has a command version list
+ * (TLV 48, not parsed here) but no entry for PHY_CONFIGURATION, so Linux would use version 1 too;
+ * a firmware that lists version 3 is not handled.
  */
 NDIS_STATUS
 IwlSendPhyConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, IWL_UCODE_TYPE Image)
