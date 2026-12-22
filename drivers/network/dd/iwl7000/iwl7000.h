@@ -306,6 +306,9 @@ typedef struct _IWL_DEVICE
     volatile UCHAR *Registers;
     ULONG RegistersLength;
     ULONG HwRev;
+    IWL_FIRMWARE *Fw;                   /* the parsed firmware file, valid while FwRaw is */
+    PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
+    BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
     ULONG IntMask;
     volatile LONG PendingInta;
     volatile LONG FhTxDone;

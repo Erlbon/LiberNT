@@ -125,52 +125,67 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("device power", IwlSendDevicePower(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
-    if (Status == NDIS_STATUS_SUCCESS)
-        Status = IwlStep("scan", IwlScan(Dev, Fw));
 
-    IwlStopDevice(Dev);
     return Status;
 }
 
-/* Bring-up probe: the INIT run, then the REGULAR run, then tear down. Init still fails on purpose. */
+/* Everything IwlBringUp and the NIC init allocated; safe at any stage, as each free skips what is not there */
 static
 VOID
-IwlProbeFirmware(IWL_DEVICE *Dev)
+IwlReleaseDevice(IWL_DEVICE *Dev)
 {
-    PUCHAR Raw;
+    IwlInterruptFree(Dev);
+    IwlPhyDbFree(Dev);
+    IwlRxFree(Dev);
+    IwlTxFree(Dev);
+    if (Dev->Fw)
+        ExFreePoolWithTag(Dev->Fw, IWL_TAG);
+    if (Dev->FwRaw)
+        ExFreePoolWithTag(Dev->FwRaw, IWL_TAG);
+    NdisMUnmapIoSpace(Dev->AdapterHandle, (PVOID)Dev->Registers, Dev->RegistersLength);
+    ExFreePoolWithTag(Dev, IWL_TAG);
+}
+
+/*
+ * The INIT run, then the REGULAR run. A probe boot then scans once and stops the card; a stay-loaded
+ * boot leaves the card running if both runs succeeded.
+ */
+static
+NDIS_STATUS
+IwlBringUp(IWL_DEVICE *Dev)
+{
+    NDIS_STATUS Status, InitStatus;
     ULONG Length;
-    IWL_FIRMWARE *Fw;
 
-    if (!NT_SUCCESS(IwlReadFirmwareFile(&Raw, &Length)))
-        return;
+    if (!NT_SUCCESS(IwlReadFirmwareFile(&Dev->FwRaw, &Length)))
+        return NDIS_STATUS_FAILURE;
 
-    Fw = ExAllocatePoolWithTag(PagedPool, sizeof(*Fw), IWL_TAG);
-    if (!Fw)
-    {
-        ExFreePoolWithTag(Raw, IWL_TAG);
-        return;
-    }
+    Dev->Fw = ExAllocatePoolWithTag(PagedPool, sizeof(*Dev->Fw), IWL_TAG);
+    if (!Dev->Fw)
+        return NDIS_STATUS_RESOURCES;
 
-    if (IwlParseFirmware(Raw, Length, Fw))
+    if (IwlParseFirmware(Dev->FwRaw, Length, Dev->Fw))
     {
         DPRINT1("IWL7000: firmware file is not a valid TLV ucode\n");
-    }
-    else if (IwlInterruptInit(Dev) == NDIS_STATUS_SUCCESS)
-    {
-        DPRINT1("IWL7000: ucode 0x%08lx\n", Fw->UcodeVersion);
-
-        /* Unlike Linux, run REGULAR even if INIT failed, so a test boot shows both results */
-        IwlRunInit(Dev, Fw);
-        IwlRunRegular(Dev, Fw);
-
-        IwlPhyDbFree(Dev);
-        IwlRxFree(Dev);
-        IwlTxFree(Dev);
-        IwlInterruptFree(Dev);
+        return NDIS_STATUS_FAILURE;
     }
 
-    ExFreePoolWithTag(Fw, IWL_TAG);
-    ExFreePoolWithTag(Raw, IWL_TAG);
+    Status = IwlInterruptInit(Dev);
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+
+    DPRINT1("IWL7000: ucode 0x%08lx\n", Dev->Fw->UcodeVersion);
+
+    /* Unlike Linux, run REGULAR even if INIT failed, so a test boot shows both results */
+    InitStatus = IwlRunInit(Dev, Dev->Fw);
+    Status = IwlRunRegular(Dev, Dev->Fw);
+    if (!Dev->StayLoaded && Status == NDIS_STATUS_SUCCESS)
+        IwlStep("scan", IwlScan(Dev, Dev->Fw));
+
+    if (!Dev->StayLoaded || Status != NDIS_STATUS_SUCCESS || InitStatus != NDIS_STATUS_SUCCESS)
+        IwlStopDevice(Dev);
+
+    return Status == NDIS_STATUS_SUCCESS ? InitStatus : Status;
 }
 
 static
@@ -182,7 +197,7 @@ IwlMiniportInitializeEx(
     _In_ PNDIS_MINIPORT_INIT_PARAMETERS InitParameters)
 {
     PNDIS_RESOURCE_LIST Resources = InitParameters->AllocatedResources;
-    IWL_DEVICE Dev;
+    IWL_DEVICE *Dev;
     PVOID Registers = NULL;
     ULONG Length = 0;
     ULONG Revision;
@@ -217,14 +232,21 @@ IwlMiniportInitializeEx(
     DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
             Revision, IWL_CSR_HW_REV_TYPE(Revision), IWL_CSR_HW_REV_STEP(Revision));
 
-    RtlZeroMemory(&Dev, sizeof(Dev));
-    Dev.AdapterHandle = MiniportAdapterHandle;
-    Dev.Registers = Registers;
-    Dev.RegistersLength = Length;
-    Dev.HwRev = Revision;
-    IwlProbeFirmware(&Dev);
+    Dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Dev), IWL_TAG);
+    if (!Dev)
+    {
+        NdisMUnmapIoSpace(MiniportAdapterHandle, Registers, Length);
+        return NDIS_STATUS_RESOURCES;
+    }
 
-    NdisMUnmapIoSpace(MiniportAdapterHandle, Registers, Length);
+    RtlZeroMemory(Dev, sizeof(*Dev));
+    Dev->AdapterHandle = MiniportAdapterHandle;
+    Dev->Registers = Registers;
+    Dev->RegistersLength = Length;
+    Dev->HwRev = Revision;
+    IwlBringUp(Dev);
+
+    IwlReleaseDevice(Dev);
     return NDIS_STATUS_ADAPTER_NOT_FOUND;
 }
 
