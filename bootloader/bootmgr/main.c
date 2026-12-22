@@ -450,6 +450,14 @@ BmMenuName(
 }
 
 static
+BOOLEAN
+BmIsLiberNT(
+    _In_ const BM_ENTRY* Entry)
+{
+    return !Entry->FirmwareDevice || Entry->FirmwareOptions != NULL;
+}
+
+static
 VOID
 BmBuildMenu(VOID)
 {
@@ -459,7 +467,7 @@ BmBuildMenu(VOID)
     {
         BmMenuName(BmEntries[i].Description, BmNames[i]);
         BmMenuNames[i] = BmNames[i];
-        BmMenuIcons[i] = (!BmEntries[i].FirmwareDevice || BmEntries[i].FirmwareOptions != NULL) ? UiMenuIconLiberNT :
+        BmMenuIcons[i] = BmIsLiberNT(&BmEntries[i]) ? UiMenuIconLiberNT :
                          BmLogos[i].Pixels ? UiMenuIconImage : UiMenuIconDesktop;
         BmMenuImages[i] = BmLogos[i].Pixels ? &BmLogos[i] : NULL;
     }
@@ -706,8 +714,10 @@ BmStartEntry(
     _In_ PBM_ENTRY Entry,
     _In_ PBM_STARTUP Startup)
 {
+    if (BmIsLiberNT(Entry))
+        GuiShowStartScreen();
     FbGuiVtbl.UnInitialize();
-    if (!UiKeepFirmwareScreen)
+    if (!BmIsLiberNT(Entry))
         GuiShowFirmwareLogo();
     BmStartSelectedApplication(Entry, Startup);
     GuiInitialize();
@@ -844,7 +854,7 @@ BmRunGuiMenu(
 
     for (;;)
     {
-        if (!FbGuiVtbl.DisplayMenu("Choose boot option",
+        if (!FbGuiVtbl.DisplayMenu("Choose what to start",
                                    BmStoreCount ? "F10  Edit boot options for the selected OS" : NULL,
                                    BmMenuNames,
                                    BmCount + BM_EXTRA_ITEMS,
@@ -968,9 +978,9 @@ BmRunMenu(
 {
     if (GuiInitialize())
     {
-        UiKeepFirmwareScreen = (Timeout > 0);
-        if (UiKeepFirmwareScreen)
-            GuiShowFirmwareLogo();
+        UiStartScreen = (Timeout > 0);
+        if (UiStartScreen)
+            GuiShowStartScreen();
         UiMenuIdle = BmMenuIdle;
         UiMenuImages = BmMenuImages;
         BmRunGuiMenu(Timeout);
@@ -1139,6 +1149,8 @@ BlMain(VOID)
         if (FwDebugEnabled && Timeout != 0)
             DbgPrint("Boot manager: started by another boot manager, starting entry %lu\n", Default + 1);
         RtlZeroMemory(&Startup, sizeof(Startup));
+        if (BmIsLiberNT(&BmEntries[Default]))
+            GuiShowStartScreen();
         BmStartSelectedApplication(&BmEntries[Default], &Startup);
         Timeout = -1;
     }

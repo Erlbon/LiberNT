@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+BACKGROUND = bytes((0x17, 0x1C, 0x27))
+
 GUESTS = {
     "arm64": ("qemu-system-aarch64", "virt", "BOOTAA64.EFI"),
     "amd64": ("qemu-system-x86_64", "q35", "BOOTX64.EFI"),
@@ -73,7 +75,7 @@ def lit_pixels(screen, left, top, right, bottom):
     count = 0
     for row in range(top, bottom):
         line = pixels[(row * width + left) * 3:(row * width + right) * 3]
-        count += sum(1 for index in range(0, len(line), 3) if line[index:index + 3] != b"\0\0\0")
+        count += sum(1 for index in range(0, len(line), 3) if line[index:index + 3] != BACKGROUND)
     return count
 
 
@@ -116,7 +118,7 @@ def countdown_screen(work):
                     if not dump.exists() or dump.stat().st_size < 16:
                         continue
                     screen = read_screen(dump)
-                    if lit_pixels(screen, *countdown_box(screen)):
+                    if screen[2].startswith(BACKGROUND) and lit_pixels(screen, *countdown_box(screen)):
                         return screen
         finally:
             vm.terminate()
@@ -135,5 +137,5 @@ with tempfile.TemporaryDirectory(prefix="libernt-fw-screen-") as directory:
     for name, box in left_over.items():
         lit = lit_pixels(screen, *box)
         assert lit == 0, f"{lit} pixels of the firmware's screen are left at the {name}"
-    assert lit_pixels(screen, width // 5, height // 5, width * 4 // 5, height * 3 // 4), "the firmware logo is not drawn"
-    print("PASS: the countdown is on a black screen with the firmware logo")
+    assert lit_pixels(screen, width // 5, height // 5, width * 4 // 5, height * 3 // 4), "the doorway is not drawn"
+    print("PASS: the countdown is on the start screen with the doorway")

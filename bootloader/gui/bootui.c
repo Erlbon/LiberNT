@@ -7,17 +7,21 @@
 
 #include <bl.h>
 #include <gui.h>
+#include <libernt/bootdoor.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include "bootui_font.h"
 #include "bootui_icons.h"
 #include "bootui_logo.h"
 
-#define BOOTUI_TEXT 0xF3F6F8
-#define BOOTUI_MUTED 0x9EABC3
-#define BOOTUI_ACCENT 0x7AAAF0
-#define BOOTUI_PANEL 0x101A2B
+#define BOOTUI_TEXT 0xE6E9EF
+#define BOOTUI_MUTED 0xA5ACBA
+#define BOOTUI_ACCENT 0xE8A33D
+#define BOOTUI_PANEL 0x1E2535
+#define BOOTUI_LINE 0x313B4F
+#define BOOTUI_FIELD 0x12171F
 #define BOOTUI_GLYPH_ARENA (512 * 1024)
+#define BOOTUI_MARGIN (BootUiWidth * 7 / 100)
 #define BOOTUI_PANE_GAP 24
 #define BOOTUI_PANE_PADDING 20
 
@@ -96,31 +100,38 @@ BootUiPixel(LONG X, LONG Y, ULONG Color, ULONG Alpha)
     *Pixel = Alpha == 255 ? Color : BootUiBlend(*Pixel, Color, Alpha);
 }
 
+/* A rectangle with its corners cut at 45 degrees */
 static VOID
-BootUiRect(LONG X, LONG Y, ULONG Width, ULONG Height, ULONG Radius,
+BootUiRect(LONG X, LONG Y, ULONG Width, ULONG Height, ULONG Cut,
            ULONG Color, ULONG Alpha)
 {
     LONG Row, Col, Dx, Dy;
     ULONG Coverage;
-    Radius = min(Radius, min(Width, Height) / 2);
+    Cut = min(Cut, min(Width, Height) / 2);
     for (Row = max(Y, BootUiClipTop); Row < min(Y + (LONG)Height, BootUiClipBottom); ++Row)
     {
         for (Col = max(X, BootUiClipLeft); Col < min(X + (LONG)Width, BootUiClipRight); ++Col)
         {
-            Dx = max((LONG)Radius - (Col - X), Col - (X + (LONG)Width - 1 - (LONG)Radius));
-            Dy = max((LONG)Radius - (Row - Y), Row - (Y + (LONG)Height - 1 - (LONG)Radius));
+            Dx = max((LONG)Cut - (Col - X), Col - (X + (LONG)Width - 1 - (LONG)Cut));
+            Dy = max((LONG)Cut - (Row - Y), Row - (Y + (LONG)Height - 1 - (LONG)Cut));
             Coverage = Alpha;
-            if (Radius && Dx > 0 && Dy > 0)
+            if (Dx > 0 && Dy > 0 && Dx + Dy > (LONG)Cut)
             {
-                LONG Distance = Dx * Dx + Dy * Dy;
-                if (Distance > (LONG)(Radius * Radius))
+                if (Dx + Dy > (LONG)Cut + 1)
                     continue;
-                if (Distance > (LONG)((Radius - 1) * (Radius - 1)))
-                    Coverage = Alpha * (Radius * Radius - Distance) / (2 * Radius - 1);
+                Coverage = Alpha / 2;
             }
             BootUiPixel(Col, Row, Color, Coverage);
         }
     }
+}
+
+static VOID
+BootUiPanel(LONG X, LONG Y, ULONG Width, ULONG Height, ULONG Cut, ULONG Border, ULONG Color)
+{
+    BootUiRect(X, Y, Width, Height, Cut, Color, 255);
+    BootUiRect(X + Border, Y + Border, Width - 2 * Border, Height - 2 * Border,
+               Cut - (Border + 1) / 2, BOOTUI_PANEL, 255);
 }
 
 static VOID
@@ -148,12 +159,9 @@ BootUiDrawErrors(ULONG Height);
 static VOID
 BootUiBackground(ULONG Height)
 {
-    LONG Row, Bottom = min((LONG)min(Height, BootUiHeight), BootUiClipBottom);
     if (!BootUiPixels)
         return;
-    for (Row = BootUiClipTop; Row < Bottom; ++Row)
-        RtlZeroMemory(&BootUiPixels[Row * BootUiWidth + BootUiClipLeft],
-                      (BootUiClipRight - BootUiClipLeft) * sizeof(ULONG));
+    BootUiRect(0, 0, BootUiWidth, min(Height, BootUiHeight), 0, BOOTDOOR_BACKGROUND, 255);
     BootUiDrawErrors(min(Height, BootUiHeight));
 }
 
@@ -251,12 +259,12 @@ BootUiCentered(ULONG Y, PCSTR Text, ULONG Size, ULONG Color)
 }
 
 static VOID
-BootUiIcon(LONG X, LONG Y, ULONG Index)
+BootUiIcon(LONG X, LONG Y, ULONG Index, ULONG Color)
 {
     ULONG Row, Col;
     for (Row = 0; Row < 24; ++Row)
         for (Col = 0; Col < 24; ++Col)
-            BootUiPixel(X + Col, Y + Row, BOOTUI_TEXT,
+            BootUiPixel(X + Col, Y + Row, Color,
                         bootui_icons[Index * 24 * 24 + Row * 24 + Col]);
 }
 
@@ -298,15 +306,18 @@ static VOID
 BootUiCursor(VOID)
 {
     if (BootUiPointerVisible)
-        BootUiIcon((LONG)BootUiPointer.X - 6, (LONG)BootUiPointer.Y - 3, 3);
+        BootUiIcon((LONG)BootUiPointer.X - 6, (LONG)BootUiPointer.Y - 3, 3, BOOTUI_TEXT);
 }
 
 static VOID
 BootUiInputLabel(VOID)
 {
     if (BootUiTabletMode)
-        BootUiText(24, 24, "Tablet mode", max(14, BootUiFontSize - 3),
-                   BOOTUI_MUTED, BootUiWidth - 48, MAXULONG);
+    {
+        ULONG Size = max(14, BootUiFontSize - 3);
+        ULONG Width = BootUiTextWidth("Tablet mode", Size, MAXULONG);
+        BootUiText(BootUiWidth - 24 - Width, 24, "Tablet mode", Size, BOOTUI_MUTED, Width, MAXULONG);
+    }
 }
 
 static BOOLEAN
@@ -353,17 +364,49 @@ BootUiLogo(ULONG Left, ULONG Top, ULONG Scale)
 }
 
 static VOID
+BootUiDoor(const BOOTDOOR* Door, ULONG Light, ULONG Glow)
+{
+    LONG Row;
+    if (!BootUiPixels || Door->Left < 0 || Door->Left + Door->Width > (LONG)BootUiWidth)
+        return;
+    for (Row = max(Door->Top, BootUiClipTop); Row < min(Door->Top + Door->Height, BootUiClipBottom); ++Row)
+        BootDoorRow(Door, Row - Door->Top, Light, Glow, &BootUiPixels[Row * BootUiWidth + Door->Left]);
+}
+
+static VOID
+BootUiDoubleLine(ULONG Y)
+{
+    ULONG Margin = BOOTUI_MARGIN;
+    BootUiRect(Margin, Y, BootUiWidth - 2 * Margin, 1, 0, BOOTUI_LINE, 255);
+    BootUiRect(Margin, Y + 3, BootUiWidth - 2 * Margin, 1, 0, BOOTUI_LINE, 255);
+}
+
+static VOID
 BootUiBrand(VOID)
 {
-    ULONG Scale = BootUiHeight < 600 ? 2 : 1;
-    ULONG Width = 48 / Scale, Height = 42 / Scale;
-    ULONG Size = BootUiHeight < 600 ? 20 : 26;
-    ULONG TextWidth = BootUiTextWidth("LiberNT", Size, MAXULONG);
-    ULONG Left = (BootUiWidth - Width - 14 - TextWidth) / 2;
-    ULONG Top = BootUiHeight < 600 ? 12 : 28;
-    BootUiLogo(Left, Top, Scale);
-    BootUiText(Left + Width + 14, Top + (Height - min(Height, Size)) / 2 - 1,
-               "LiberNT", Size, BOOTUI_TEXT, TextWidth, MAXULONG);
+    BOOTDOOR Door;
+    ULONG Size = BootUiFontSize * 3 / 2;
+    BootDoorLayout(&Door, BOOTUI_MARGIN + Size / 2, BootUiFontSize, Size * 5 / 2);
+    BootUiDoor(&Door, BOOTDOOR_LIGHT_MAX, 255);
+    BootUiText(BOOTUI_MARGIN + Size * 5 / 4, BootUiFontSize + Size / 8, "Ianitor", Size,
+               BOOTUI_TEXT, BootUiWidth / 2, MAXULONG);
+    BootUiDoubleLine(BootUiFontSize * 7 / 2);
+}
+
+/* The kernel lights this same door and keeps the text, so nothing jumps when it takes the screen over */
+static VOID
+BootUiDrawStartScreen(PCSTR Text, PCSTR Hint)
+{
+    BOOTDOOR Door;
+    ULONG Size = max(14, BootUiHeight * BOOTDOOR_TEXT_SIZE / BOOTDOOR_SCREEN);
+    BootUiBackground(BootUiHeight);
+    BootDoorLayoutScreen(&Door, BootUiWidth, BootUiHeight);
+    BootUiDoor(&Door, 0, 0);
+    BootUiCentered(BootUiHeight * BOOTDOOR_NAME_TOP / BOOTDOOR_SCREEN, "Ianitor",
+                   BootUiHeight * BOOTDOOR_NAME_SIZE / BOOTDOOR_SCREEN, BOOTUI_TEXT);
+    BootUiCentered(BootUiHeight * BOOTDOOR_TEXT_TOP / BOOTDOOR_SCREEN, Text, Size, BOOTUI_MUTED);
+    if (Hint)
+        BootUiCentered(BootUiHeight * BOOTDOOR_BOTTOM / BOOTDOOR_SCREEN + 4, Hint, Size * 4 / 5, BOOTUI_MUTED);
 }
 
 static VOID
@@ -536,10 +579,10 @@ BootUiMessageBoxCritical(PCSTR Message)
     static const CHAR Prompt[] = "Enter, volume button, or tap  Continue";
     ULONG X = 2, Y = 2, I;
     BOOLEAN Extended;
-    BOOLEAN KeepFirmwareScreen = UiKeepFirmwareScreen;
+    BOOLEAN StartScreen = UiStartScreen;
     BOOLEAN ShowProgress = UiProgressBar.Show;
     ULONG Key;
-    UiKeepFirmwareScreen = FALSE;
+    UiStartScreen = FALSE;
     UiProgressBar.Show = FALSE;
     FbConsClearScreen(ATTR(COLOR_WHITE, COLOR_BLACK));
     while (*Message && Y + 3 < UiScreenHeight)
@@ -576,7 +619,7 @@ BootUiMessageBoxCritical(PCSTR Message)
             break;
         MachHwIdle();
     }
-    UiKeepFirmwareScreen = KeepFirmwareScreen;
+    UiStartScreen = StartScreen;
     UiProgressBar.Show = ShowProgress;
 }
 
@@ -618,7 +661,7 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
     ULONG MaxLines = max(1, (BootUiHeight - 180) / LineHeight);
     ULONG Lines, Visible, Top, PanelHeight, Key, Offset = 0, Cursor = 0, Start = 0;
     BOOLEAN Extended;
-    BOOLEAN KeepFirmwareScreen = UiKeepFirmwareScreen;
+    BOOLEAN StartScreen = UiStartScreen;
     BOOLEAN ShowProgress = UiProgressBar.Show;
     BOOLEAN Accept = FALSE, Timer = FALSE, Footer = FALSE;
     LONG Remaining = -1, PressedButton = -1;
@@ -635,7 +678,7 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
         RtlStringCbCopyA(Original, Length, Edit);
         Cursor = (ULONG)strlen(Edit);
     }
-    UiKeepFirmwareScreen = FALSE;
+    UiStartScreen = FALSE;
     UiProgressBar.Show = FALSE;
     Timer = !Edit && MachSetInputTimer(300);
     while (Timer && !MachInputTimerExpired())
@@ -663,7 +706,7 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
         Top = (BootUiHeight - min(PanelHeight, BootUiHeight)) / 2;
         EditY = Top + 40 + Visible * LineHeight;
         ButtonY = Top + PanelHeight - 56;
-        BootUiRect(Left, Top, Width, PanelHeight, 14, BOOTUI_PANEL, 255);
+        BootUiPanel(Left, Top, Width, PanelHeight, 14, 1, BOOTUI_LINE);
         BootUiParagraph(Message, Left + 24, Top + 24, Width - 48, Visible, Offset);
         if (Edit)
         {
@@ -672,19 +715,19 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
                 Start = Cursor;
             while (BootUiTextWidth(Edit + Start, BootUiFontSize, Cursor - Start) > Width - 80)
                 ++Start;
-            BootUiRect(Left + 24, EditY, Width - 48, BootUiFontSize + 20, 6, 0x081020, 255);
+            BootUiRect(Left + 24, EditY, Width - 48, BootUiFontSize + 20, 6, BOOTUI_FIELD, 255);
             BootUiText(Left + 36, EditY + 8, Edit + Start, BootUiFontSize, BOOTUI_TEXT, Width - 72, MAXULONG);
             TextWidth = BootUiTextWidth(Edit + Start, BootUiFontSize, Cursor - Start);
             BootUiRect(Left + 36 + TextWidth, EditY + 8, 2, BootUiFontSize + 4, 0, BOOTUI_ACCENT, 255);
         }
         BootUiInputLabel();
-        BootUiRect(Left + 24, ButtonY, ButtonWidth, 40, 6, BOOTUI_TEXT, Accept ? 14 : 40);
-        BootUiText(Left + 40, ButtonY + 8, Edit ? "Cancel" : "Back", Size,
+        BootUiPanel(Left + 24, ButtonY, ButtonWidth, 40, 6, Accept ? 1 : 2, Accept ? BOOTUI_LINE : BOOTUI_ACCENT);
+        BootUiText(Left + 40, ButtonY + (40 - Size) / 2 - 2, Edit ? "Cancel" : "Back", Size,
                    BOOTUI_TEXT, ButtonWidth - 32, MAXULONG);
         if (Edit)
         {
-            BootUiRect(Left + 40 + ButtonWidth, ButtonY, ButtonWidth, 40, 6, BOOTUI_TEXT, Accept ? 40 : 14);
-            BootUiText(Left + 56 + ButtonWidth, ButtonY + 8, "Start", Size,
+            BootUiPanel(Left + 40 + ButtonWidth, ButtonY, ButtonWidth, 40, 6, Accept ? 2 : 1, Accept ? BOOTUI_ACCENT : BOOTUI_LINE);
+            BootUiText(Left + 56 + ButtonWidth, ButtonY + (40 - Size) / 2 - 2, "Start", Size,
                        BOOTUI_TEXT, ButtonWidth - 32, MAXULONG);
         }
         if (Remaining > 0)
@@ -777,9 +820,9 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
                 FrLdrTempFree(Original, 'eUiB');
             }
             MachSetInputTimer(0);
-            UiKeepFirmwareScreen = KeepFirmwareScreen;
+            UiStartScreen = StartScreen;
             UiProgressBar.Show = ShowProgress;
-            BootUiRect(Left, Top, Width, PanelHeight, 0, 0, 255);
+            BootUiRect(Left, Top, Width, PanelHeight, 0, BOOTDOOR_BACKGROUND, 255);
             VidFbPresent(BootUiPixels, Left, Top, Width, PanelHeight);
             MachVideoSync();
             return Key == KEY_ENTER;
@@ -820,17 +863,17 @@ BootUiTickProgressBar(ULONG Progress)
     ULONG Width = min(720, BootUiWidth - 64);
     ULONG Left = (BootUiWidth - Width) / 2;
     ULONG Top = BootUiHeight - 100;
-    BootUiRect(0, Top - 20, BootUiWidth, 120, 0, 0, 255);
+    BootUiRect(0, Top - 20, BootUiWidth, 120, 0, BOOTDOOR_BACKGROUND, 255);
     BootUiCentered(Top, BootUiProgressText, max(14, BootUiFontSize - 3), BOOTUI_MUTED);
-    BootUiRect(Left, Top + 44, Width, 10, 5, 0x23314A, 255);
-    BootUiRect(Left, Top + 44, Width * min(Progress, 10000) / 10000, 10, 5, BOOTUI_ACCENT, 255);
+    BootUiRect(Left, Top + 44, Width, 10, 3, BOOTUI_LINE, 255);
+    BootUiRect(Left, Top + 44, Width * min(Progress, 10000) / 10000, 10, 3, BOOTUI_ACCENT, 255);
     BootUiPresentRegion(Top - 20, 120);
 }
 
 static VOID
 BootUiDrawProgressBar(ULONG Left, ULONG Top, ULONG Right, ULONG Bottom, PCSTR Text)
 {
-    UiKeepFirmwareScreen = TRUE;
+    UiStartScreen = TRUE;
     BootUiBackground(BootUiHeight);
     BootUiPresent();
     UiInitProgressBar(Left, Top, Right, Bottom, Text);
@@ -875,8 +918,7 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
 {
     ULONG I, Count = 0, Total, Rank = 0, First, Visible, Row = 0;
     ULONG RowHeight = BootUiFontSize + 30;
-    ULONG Width = min(BootUiWidth - 64, max(440, BootUiWidth * 2 / 5));
-    ULONG Left = (BootUiWidth - Width) / 2, Top, TextWidth, Icon, Size;
+    ULONG Left = BOOTUI_MARGIN, Width = BootUiWidth - 2 * Left, Top, Icon, Size;
     ULONG PaneLeft = 0, PaneWidth = 0, PaneHeight, Lines;
     PCSTR Description = NULL;
     CHAR Status[320];
@@ -887,23 +929,20 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
         if (I == Menu->SelectedMenuItem)
             Rank = Count;
         ++Count;
-        TextWidth = BootUiTextWidth(Menu->MenuItemList[I], BootUiFontSize, MAXULONG);
-        Width = min(BootUiWidth - 64, max(Width, TextWidth + 96));
     }
     Total = Count;
-    Left = (BootUiWidth - Width) / 2;
-    Visible = min(Count, max(1, (BootUiHeight - (BootUiHeight >= 600 ? 260 : 200)) / RowHeight));
+    Size = max(14, BootUiFontSize - 5);
+    Top = BootUiFontSize * 5 + Size;
+    Visible = min(Count, max(1, (BootUiHeight - min(BootUiHeight, Top + 124 + Size)) / RowHeight));
     First = Rank >= Visible ? Rank - Visible + 1 : 0;
     if (First + Visible > Count)
         First = Count - Visible;
-    Top = (BootUiHeight - Visible * RowHeight) / 2;
-    Size = max(14, BootUiFontSize - 5);
     if (UiMenuDescriptions)
     {
         PaneWidth = min(440, max(300, BootUiWidth * 3 / 10));
-        if (Width + BOOTUI_PANE_GAP + PaneWidth + 64 <= BootUiWidth)
+        if (Width >= 440 + BOOTUI_PANE_GAP + PaneWidth)
         {
-            Left = (BootUiWidth - Width - BOOTUI_PANE_GAP - PaneWidth) / 2;
+            Width -= BOOTUI_PANE_GAP + PaneWidth;
             PaneLeft = Left + Width + BOOTUI_PANE_GAP;
             Description = UiMenuDescriptions[Menu->SelectedMenuItem];
         }
@@ -921,7 +960,7 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
             BootUiInvalidate(Left, Top + min(Rank, Layout->Rank) * RowHeight, Left + Width,
                              Top + (max(Rank, Layout->Rank) + 1) * RowHeight);
         if (Layout->TimeOut != TimeOut || (TimeOut > 0 && Layout->Rank != Rank))
-            BootUiInvalidate(0, BootUiHeight - 104 - Size / 4, BootUiWidth, BootUiHeight - 104 + 2 * Size);
+            BootUiInvalidate(0, BootUiHeight - 114 - Size / 4, BootUiWidth, BootUiHeight - 82);
         if (Layout->PointerVisible != BootUiPointerVisible ||
             Layout->PointerX != BootUiPointer.X || Layout->PointerY != BootUiPointer.Y)
         {
@@ -952,7 +991,7 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
     BootUiBackground(BootUiHeight);
     BootUiBrand();
     BootUiInputLabel();
-    BootUiCentered(Top - 52, Menu->MenuHeader, Size, BOOTUI_MUTED);
+    BootUiText(Left, BootUiFontSize * 17 / 4, Menu->MenuHeader, Size, BOOTUI_MUTED, Width, MAXULONG);
     Count = 0;
     for (I = 0; I < Menu->MenuItemCount; ++I)
     {
@@ -966,7 +1005,12 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
             break;
         Y = Top + Row++ * RowHeight;
         if (I == Menu->SelectedMenuItem)
-            BootUiRect(Left, Y + 3, Width, RowHeight - 6, 9, 0xFFFFFF, 35);
+        {
+            BootUiPanel(Left, Y + 3, Width, RowHeight - 8, 9, 2, BOOTUI_ACCENT);
+            BootUiIcon(Left + Width - 40, Y + (RowHeight - 24) / 2, 1, BOOTUI_ACCENT);
+        }
+        else
+            BootUiPanel(Left, Y + 3, Width, RowHeight - 8, 9, 1, BOOTUI_LINE);
         Icon = CanEscape ? 1 : 0;
         if (!strcmp(Item, "Startup options") || !strcmp(Item, "Settings"))
             Icon = 1;
@@ -985,26 +1029,26 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
         }
         else if (Menu->MenuItemIcons && Menu->MenuItemIcons[I] == UiMenuIconDesktop)
         {
-            BootUiIcon(Left + 20, Y + (RowHeight - 24) / 2, 0);
+            BootUiIcon(Left + 20, Y + (RowHeight - 24) / 2, 0, BOOTUI_TEXT);
             TextInset = 64;
         }
         else if (Icon)
         {
-            BootUiIcon(Left + 20, Y + (RowHeight - 24) / 2, Icon);
+            BootUiIcon(Left + 20, Y + (RowHeight - 24) / 2, Icon, BOOTUI_TEXT);
             TextInset = 64;
         }
         else
             TextInset = 20;
-        BootUiText(Left + TextInset, Y + (RowHeight - BootUiFontSize) / 2 - 2,
-                   Item, BootUiFontSize, I == Menu->SelectedMenuItem ? BOOTUI_TEXT : 0xC6D1D5,
-                   Width - TextInset - 20, MAXULONG);
+        BootUiText(Left + TextInset, Y + (RowHeight - BootUiFontSize) / 2 - 4,
+                   Item, BootUiFontSize, BOOTUI_TEXT,
+                   Width - TextInset - 48, MAXULONG);
     }
     if (Description)
     {
         Lines = BootUiParagraph(Description, 0, 0, PaneWidth - 2 * BOOTUI_PANE_PADDING, 0, 0);
         PaneHeight = 2 * BOOTUI_PANE_PADDING + BootUiFontSize + 14 + Lines * (max(14, BootUiFontSize - 2) + 8);
         PaneHeight = max(PaneHeight, Visible * RowHeight - 6);
-        BootUiRect(PaneLeft, Top + 3, PaneWidth, PaneHeight, 14, 0xFFFFFF, 20);
+        BootUiPanel(PaneLeft, Top + 3, PaneWidth, PaneHeight, 14, 1, BOOTUI_LINE);
         BootUiText(PaneLeft + BOOTUI_PANE_PADDING, Top + 3 + BOOTUI_PANE_PADDING,
                    Menu->MenuItemList[Menu->SelectedMenuItem], BootUiFontSize, BOOTUI_TEXT,
                    PaneWidth - 2 * BOOTUI_PANE_PADDING, MAXULONG);
@@ -1016,7 +1060,7 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
     {
         RtlStringCbPrintfA(Status, sizeof(Status), "%lu / %lu", Rank + 1,
                           Total);
-        BootUiCentered(Top + Visible * RowHeight + 12, Status, Size, BOOTUI_MUTED);
+        BootUiText(Left, Top + Visible * RowHeight + 2, Status, Size, BOOTUI_MUTED, Width, MAXULONG);
     }
     if (TimeOut > 0)
     {
@@ -1029,17 +1073,18 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
             RtlStringCbPrintfA(Status, sizeof(Status), "%s in %ld seconds", Item, TimeOut);
         else
             RtlStringCbPrintfA(Status, sizeof(Status), "%s %s in %ld seconds", Verb, Item, TimeOut);
-        BootUiCentered(BootUiHeight - 104, Status, Size, BOOTUI_ACCENT);
+        BootUiText(Left, BootUiHeight - 114, Status, Size, BOOTUI_ACCENT, BootUiWidth - 2 * Left, MAXULONG);
     }
     else if (BootUiStatus[0])
-        BootUiCentered(BootUiHeight - 104, BootUiStatus, Size, BOOTUI_ACCENT);
+        BootUiText(Left, BootUiHeight - 114, BootUiStatus, Size, BOOTUI_ACCENT, BootUiWidth - 2 * Left, MAXULONG);
+    BootUiRect(Left, BootUiHeight - 80, BootUiWidth - 2 * Left, 1, 0, BOOTUI_LINE, 255);
     if (Menu->MenuFooter)
-        BootUiCentered(BootUiHeight - 74, Menu->MenuFooter, Size, BOOTUI_MUTED);
-    BootUiCentered(BootUiHeight - 40,
+        BootUiText(Left, BootUiHeight - 72, Menu->MenuFooter, Size, BOOTUI_MUTED, BootUiWidth - 2 * Left, MAXULONG);
+    BootUiText(Left, BootUiHeight - 40,
                    BootUiTabletMode ? "Volume up / down  Select     Wait 5 seconds to choose" :
                    CanEscape ? "Tap to choose     Up / Down  Select     Enter  Choose     Esc  Back" :
                                "Tap to start     Up / Down  Select     Enter  Start",
-                   Size, BOOTUI_MUTED);
+                   Size, BOOTUI_MUTED, BootUiWidth - 2 * Left, MAXULONG);
     BootUiCursor();
     BootUiPresent();
     BootUiSetClip(0, 0, BootUiWidth, BootUiHeight);
@@ -1052,16 +1097,10 @@ BootUiDrawMenu(PUI_MENU_INFO Menu)
 }
 
 static VOID
-BootUiCountdownClip(ULONG Size)
+BootUiShowStartScreen(PCSTR Text, PCSTR Hint)
 {
-    BootUiSetClip(0, BootUiHeight - 100 - Size / 4, BootUiWidth, BootUiHeight - 56 + 2 * Size);
-}
-
-static VOID
-BootUiEraseCountdown(VOID)
-{
-    BootUiCountdownClip(max(14, BootUiFontSize - 3));
-    BootUiBackground(BootUiHeight);
+    BootUiSetClip(0, BootUiHeight * BOOTDOOR_TEXT_TOP / BOOTDOOR_SCREEN - 4, BootUiWidth, BootUiHeight);
+    BootUiDrawStartScreen(Text, Hint);
     BootUiPresent();
     BootUiSetClip(0, 0, BootUiWidth, BootUiHeight);
 }
@@ -1070,15 +1109,21 @@ static VOID
 BootUiDrawCountdown(LONG TimeOut)
 {
     CHAR Text[80];
-    ULONG Size = max(14, BootUiFontSize - 3);
-    BootUiCountdownClip(Size);
-    BootUiBackground(BootUiHeight);
     RtlStringCbPrintfA(Text, sizeof(Text), "Starting in %ld %s", TimeOut,
                        TimeOut == 1 ? "second" : "seconds");
-    BootUiCentered(BootUiHeight - 100, Text, Size, BOOTUI_TEXT);
-    BootUiCentered(BootUiHeight - 56, "Press a key, a volume button, or tap to open the boot menu", Size, BOOTUI_TEXT);
+    BootUiShowStartScreen(Text, "Press a key, a volume button, or tap to open the boot menu");
+}
+
+VOID
+GuiShowStartScreen(VOID)
+{
+    BOOLEAN Ready = BootUiPixels != NULL;
+    if (!Ready && !BootUiInitialize())
+        return;
+    BootUiDrawStartScreen("Starting LiberNT", NULL);
     BootUiPresent();
-    BootUiSetClip(0, 0, BootUiWidth, BootUiHeight);
+    if (!Ready)
+        BootUiUnInitialize();
 }
 
 static ULONG
@@ -1135,14 +1180,14 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
     Menu.Context = Context;
     UiProgressBar.Show = FALSE;
     if (TimeOut < 0)
-        UiKeepFirmwareScreen = FALSE;
+        UiStartScreen = FALSE;
     Second = ArcGetTime()->Second;
     Timer = MachSetInputTimer(TimeOut > 0 ? 1000 : 0);
     for (;;)
     {
         if (Redraw)
         {
-            if (UiKeepFirmwareScreen)
+            if (UiStartScreen)
                 BootUiDrawCountdown(TimeOut);
             else
                 BootUiRenderMenu(&Menu, TimeOut, CanEscape, &Layout);
@@ -1155,7 +1200,7 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
             {
                 BootUiTabletMode = TRUE;
                 TimeOut = 5;
-                if (!UiKeepFirmwareScreen)
+                if (!UiStartScreen)
                     BootUiMoveSelection(&Menu, Key == KEY_VOLUME_UP);
             }
             else
@@ -1167,9 +1212,9 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
             Second = ArcGetTime()->Second;
             Redraw = TRUE;
             Pressed = MAXULONG;
-            if (UiKeepFirmwareScreen)
+            if (UiStartScreen)
             {
-                UiKeepFirmwareScreen = FALSE;
+                UiStartScreen = FALSE;
                 if (!Extended || Key != KEY_F10)
                     continue;
             }
@@ -1203,11 +1248,11 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
         }
         else if (BootUiReadPointer(&Previous))
         {
-            if (UiKeepFirmwareScreen)
+            if (UiStartScreen)
             {
                 if (BootUiPointer.LeftButton || BootUiPointer.RightButton)
                 {
-                    UiKeepFirmwareScreen = FALSE;
+                    UiStartScreen = FALSE;
                     TimeOut = -1;
                     MachSetInputTimer(0);
                     Redraw = TRUE;
@@ -1255,8 +1300,8 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
 CheckTimeout:
         if (!TimeOut)
         {
-            if (UiKeepFirmwareScreen)
-                BootUiEraseCountdown();
+            if (UiStartScreen)
+                BootUiShowStartScreen("Starting LiberNT", NULL);
             break;
         }
         if (TimeOut > 0 &&
