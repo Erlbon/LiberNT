@@ -65,3 +65,34 @@ IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     }
     return NDIS_STATUS_SUCCESS;
 }
+
+#define IWL_MAC_CONTEXT_CMD         0x28
+#define IWL_MAC_CMD_SIZE            148
+#define IWL_MAC_ACTION_ADD          1
+#define IWL_MAC_TYPE_BSS_STA        5
+#define IWL_MAC_CCK_RATES           0x0F
+#define IWL_MAC_OFDM_RATES          0x15
+#define IWL_MAC_FILTER_ACCEPT_GRP   (1 << 2)
+#define IWL_MAC_FILTER_IN_BEACON    (1 << 6)
+
+/*
+ * iwl_mvm_mac_ctxt_add for an unassociated station: MAC id 0, color 0, TSF A, broadcast BSSID.
+ * Linux does this in add_interface before any scan. The ACK rate masks are what
+ * iwl_mvm_ack_rates gives when no basic rate is set (1/2/5.5/11 and 6/12/24 Mbps); the QoS block
+ * stays zero as it is before mac80211 sets the queue parameters.
+ */
+NDIS_STATUS
+IwlAddMacContext(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[IWL_MAC_CMD_SIZE] = {0};
+
+    IwlPut32(Cmd + 4, IWL_MAC_ACTION_ADD);
+    IwlPut32(Cmd + 8, IWL_MAC_TYPE_BSS_STA);
+    RtlCopyMemory(Cmd + 16, Dev->MacAddress, 6);
+    RtlFillMemory(Cmd + 24, 6, 0xFF);
+    IwlPut32(Cmd + 32, IWL_MAC_CCK_RATES);
+    IwlPut32(Cmd + 36, IWL_MAC_OFDM_RATES);
+    IwlPut32(Cmd + 52, IWL_MAC_FILTER_ACCEPT_GRP | IWL_MAC_FILTER_IN_BEACON);
+
+    return IwlSendCommand(Dev, IWL_MAC_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+}
