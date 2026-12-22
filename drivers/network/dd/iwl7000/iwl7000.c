@@ -266,6 +266,8 @@ IwlMiniportInitializeEx(
     Dev->AdapterHandle = MiniportAdapterHandle;
     Dev->RadioOn = TRUE;
     NdisAllocateSpinLock(&Dev->Lock);
+    NdisAllocateSpinLock(&Dev->NicLock);
+    NdisAllocateSpinLock(&Dev->Tx.BssLock);
 
     /* NDIS wants the registration attributes before any resource is used; the shared memory needs a bus master with a DMA handle (as in dc21x4) */
     RtlZeroMemory(&Registration, sizeof(Registration));

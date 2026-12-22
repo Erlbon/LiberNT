@@ -149,6 +149,12 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     UCHAR Cmd = Packet[4];
     UCHAR Group = Packet[5];
 
+    if (Cmd == IWL_TX_CMD && Group == 0)
+    {
+        IwlTxHandleTxResponse(Dev, Packet, Length);
+        return;
+    }
+
     IwlTxHandleResponse(Dev, Packet, Length);
     IwlCalibHandleNotification(Dev, Packet, Length);
 

@@ -3,7 +3,9 @@
  * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
  * PURPOSE:     Host command queue setup, ported from iwl_pcie_tx_alloc, iwl_pcie_tx_init,
  *              iwl_pcie_tx_start and iwl_trans_pcie_txq_enable in the Linux pcie/tx.c.
- *              Only queue 0 (the command queue) is created; the data queues come with M6.
+ *              Queue 0 is the command queue; the BSS queue 4 carries every frame to the AP
+ *              (management frames and EAPOL, from iwl_trans_pcie_tx and mvm/tx.c). Aggregation, QoS
+ *              and encryption by the firmware come with M6.
  * COPYRIGHT:   Copyright 2026 Erlbon
  */
 
@@ -34,6 +36,9 @@ IwlTxInit(IWL_DEVICE *Dev)
     RtlZeroMemory(Tx->Va, IWL_TX_AREA_SIZE);
     Tx->WritePtr = 0;
     Tx->ReadPtr = 0;
+    Tx->BssWritePtr = 0;
+    Tx->BssReadPtr = 0;
+    Tx->QueuesEnabled = 0;
     TfdPa = Tx->Pa;
     TfdPa.QuadPart += IWL_TX_TFD_OFFSET;
 
@@ -46,6 +51,8 @@ IwlTxInit(IWL_DEVICE *Dev)
     IwlWrite32(Dev, IWL_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * IWL_CMD_QUEUE, (ULONG)(TfdPa.QuadPart >> 8));
     IwlWrite32(Dev, IWL_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * IWL_AUX_QUEUE,
                (ULONG)((Tx->Pa.QuadPart + IWL_TX_AUX_TFD_OFFSET) >> 8));
+    IwlWrite32(Dev, IWL_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * IWL_BSS_QUEUE,
+               (ULONG)((Tx->Pa.QuadPart + IWL_TX_BSS_TFD_OFFSET) >> 8));
     IwlReleaseNicAccess(Dev);
 
     /* The Linux driver also sets ENABLE_31_QUEUES because the 7000 family has 31 queues */
@@ -108,32 +115,31 @@ IwlTxStart(IWL_DEVICE *Dev)
 }
 
 /*
- * iwl_mvm_enable_aux_snif_queue: iwl_trans_pcie_txq_enable with a config, for a queue that is not
- * the command queue, not aggregating, starting at ring index 0. No frames are sent on it yet.
+ * iwl_mvm_enable_txq for a queue that does not aggregate. The mvm op mode passes no config to
+ * iwl_trans_pcie_txq_enable, so the host only puts both ring pointers at index 0 and the firmware
+ * sets up the scheduler (FIFO, window) from SCD_QUEUE_CFG (struct iwl_scd_txq_cfg_cmd).
  */
 NDIS_STATUS
-IwlTxEnableAuxQueue(IWL_DEVICE *Dev)
+IwlTxEnableQueue(IWL_DEVICE *Dev, ULONG Queue, ULONG Fifo, ULONG StaId, ULONG Tid)
 {
-    IwlWritePrph(Dev, IWL_SCD_QUEUE_STATUS_BITS(IWL_AUX_QUEUE),
-                 (0 << IWL_SCD_QUEUE_STTS_REG_POS_ACTIVE) | (1 << IWL_SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN));
-    IwlSetBitsPrph(Dev, IWL_SCD_QUEUECHAIN_SEL, 1 << IWL_AUX_QUEUE);
-    IwlClearBitsPrph(Dev, IWL_SCD_AGGR_SEL, 1 << IWL_AUX_QUEUE);
+    UCHAR Cmd[IWL_SCD_QUEUE_CFG_SIZE] = {0};
+    NDIS_STATUS Status;
 
     if (!IwlGrabNicAccess(Dev))
         return NDIS_STATUS_FAILURE;
-    IwlWrite32(Dev, IWL_HBUS_TARG_WRPTR, IWL_AUX_QUEUE << 8);
+    IwlWrite32(Dev, IWL_HBUS_TARG_WRPTR, Queue << 8);
     IwlReleaseNicAccess(Dev);
 
-    IwlWritePrph(Dev, IWL_SCD_QUEUE_RDPTR(IWL_AUX_QUEUE), 0);
-    IwlWriteMem32(Dev, Dev->Tx.ScdBase + IWL_SCD_CONTEXT_QUEUE_OFFSET(IWL_AUX_QUEUE), 0);
-    IwlWriteMem32(Dev, Dev->Tx.ScdBase + IWL_SCD_CONTEXT_QUEUE_OFFSET(IWL_AUX_QUEUE) + sizeof(ULONG),
-                  IWL_SCD_WIN_AND_FRAME_LIMIT);
-    IwlWritePrph(Dev, IWL_SCD_QUEUE_STATUS_BITS(IWL_AUX_QUEUE),
-                 (1 << IWL_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
-                 (IWL_AUX_FIFO << IWL_SCD_QUEUE_STTS_REG_POS_TXF) |
-                 (1 << IWL_SCD_QUEUE_STTS_REG_POS_WSL) |
-                 IWL_SCD_QUEUE_STTS_REG_MSK);
-    return NDIS_STATUS_SUCCESS;
+    Cmd[1] = (UCHAR)StaId;
+    Cmd[2] = (UCHAR)Tid;
+    Cmd[3] = (UCHAR)Queue;
+    Cmd[4] = 1;                     /* SCD_CFG_ENABLE_QUEUE */
+    Cmd[6] = (UCHAR)Fifo;
+    Cmd[7] = IWL_SCD_FRAME_LIMIT;
+    Status = IwlSendCommand(Dev, IWL_SCD_QUEUE_CFG_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+    if (Status == NDIS_STATUS_SUCCESS)
+        Dev->Tx.QueuesEnabled |= 1 << Queue;
+    return Status;
 }
 
 /* iwl_pcie_txq_build_tfd + iwl_pcie_gen1_tfd_set_tb: TB i is at byte 4 + 6 * i, the TFD is 128 bytes */
@@ -273,6 +279,209 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     IwlReleaseNicAccess(Dev);
     InterlockedExchange(&Tx->CmdPending, 0);
     InterlockedExchange(&Tx->CmdDone, 1);
+}
+
+#define TX_CMD_FLG_ACK              0x0008
+#define TX_CMD_FLG_BT_PRIO_POS      11
+#define TX_CMD_LIFE_TIME_INFINITE   0xFFFFFFFF
+#define IWL_RTS_DEFAULT_RETRY_LIMIT 60
+#define IWL_DEFAULT_TX_RETRY        15
+#define IWL_TID_NON_QOS             0
+#define PM_FRAME_NONE               0
+#define PM_FRAME_MGMT               2
+#define PM_FRAME_ASSOC              3
+#define TX_CMD_OFFLD_MH_SIZE        8
+
+/* struct iwl_tx_cmd_v6_params offsets */
+#define TXP_LEN                     0
+#define TXP_OFFLOAD_ASSIST          2
+#define TXP_FLAGS                   4
+#define TXP_RATE_N_FLAGS            12
+#define TXP_STA_ID                  16
+#define TXP_LIFE_TIME               40
+#define TXP_DRAM_LSB_PTR            44
+#define TXP_DRAM_MSB_PTR            48
+#define TXP_RTS_RETRY_LIMIT         49
+#define TXP_DATA_RETRY_LIMIT        50
+#define TXP_TID_TSPEC               51
+#define TXP_PM_FRAME_TIMEOUT        52
+
+static const UCHAR IwlEapolSnap[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
+
+/*
+ * iwl_mvm_set_tx_cmd, iwl_mvm_set_tx_cmd_rate and the buffer layout of iwl_trans_pcie_tx for an
+ * unprotected management or non-QoS data frame: Slot gets the command header, the Tx parameters
+ * and the frame, to be sent as TB 0 (the first IWL_FIRST_TB_SIZE bytes, copied by the caller) and
+ * TB 1 (the rest). Returns the number of bytes used, or 0 for a frame this does not handle
+ * (control frames, QoS or four-address headers, which would need the MH_PAD padding, and frames
+ * that do not fit). The sequence number and the scratch address are the caller's.
+ */
+ULONG
+IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULONG RateNFlags, BOOLEAN Band24)
+{
+    PUCHAR Params = Slot + IWL_TX_CMD_HEADER_SIZE;
+    BOOLEAN Mgmt = (Frame[0] & 0x0C) == 0x00;
+    BOOLEAN Data = (Frame[0] & 0x0C) == 0x08;
+    UCHAR Subtype = Frame[0] & 0xF0;
+    ULONG HeaderLength = 24;
+    ULONG Flags = TX_CMD_FLG_SEQ_CTL;
+    ULONG Pm = PM_FRAME_NONE;
+
+    if (Data && (Frame[1] & 3) == 3)
+        HeaderLength += 6;
+    if (Data && (Subtype & 0x80))
+        HeaderLength += 2;
+    if ((!Mgmt && !Data) || Length < HeaderLength || (HeaderLength & 3) ||
+        IWL_TX_FRAME_OFFSET + Length > IWL_TX_SLOT_SIZE)
+        return 0;
+
+    if (!(Frame[4] & 1))
+        Flags |= TX_CMD_FLG_ACK;
+
+    if (Mgmt)
+    {
+        /* iwl_mvm_bt_coex_tx_prio: management frames, except disassociation, get priority 3 on 2.4 GHz */
+        if (Band24 && Subtype != 0xA0)
+            Flags |= 3 << TX_CMD_FLG_BT_PRIO_POS;
+        Pm = (Subtype == 0x00 || Subtype == 0x20) ? PM_FRAME_ASSOC : PM_FRAME_MGMT;
+    }
+    else if (Length >= HeaderLength + sizeof(IwlEapolSnap) &&
+             RtlEqualMemory(Frame + HeaderLength, IwlEapolSnap, sizeof(IwlEapolSnap)))
+    {
+        Pm = PM_FRAME_MGMT;
+    }
+
+    RtlZeroMemory(Slot, IWL_TX_FRAME_OFFSET);
+    Slot[0] = IWL_TX_CMD;
+    IwlPut16(Params + TXP_LEN, Length);
+    IwlPut16(Params + TXP_OFFLOAD_ASSIST, (HeaderLength / 2) << TX_CMD_OFFLD_MH_SIZE);
+    IwlPut32(Params + TXP_FLAGS, Flags);
+    IwlPut32(Params + TXP_RATE_N_FLAGS, RateNFlags);
+    Params[TXP_STA_ID] = StaId;
+    IwlPut32(Params + TXP_LIFE_TIME, TX_CMD_LIFE_TIME_INFINITE);
+    Params[TXP_RTS_RETRY_LIMIT] = IWL_RTS_DEFAULT_RETRY_LIMIT;
+    Params[TXP_DATA_RETRY_LIMIT] = IWL_DEFAULT_TX_RETRY;
+    Params[TXP_TID_TSPEC] = Data ? IWL_TID_NON_QOS : IWL_MAX_TID_COUNT;
+    IwlPut16(Params + TXP_PM_FRAME_TIMEOUT, Pm);
+    RtlCopyMemory(Slot + IWL_TX_FRAME_OFFSET, Frame, Length);
+    return IWL_TX_FRAME_OFFSET + Length;
+}
+
+/*
+ * iwl_txq_gen1_update_byte_cnt_tbl for a frame without firmware encryption: the 7000 family
+ * counts in dwords, and the first 64 entries are duplicated after the ring.
+ */
+static
+VOID
+IwlTxUpdateByteCount(IWL_DEVICE *Dev, ULONG Queue, ULONG Index, ULONG Length, UCHAR StaId)
+{
+    PUSHORT Table = (PUSHORT)((PUCHAR)Dev->Tx.Va + IWL_TX_BC_OFFSET) + Queue * IWL_BC_ENTRIES;
+    USHORT Entry = (USHORT)(((Length + 8 + 3) / 4) | (StaId << 12));
+
+    Table[Index] = Entry;
+    if (Index < IWL_BC_DUP_ENTRIES)
+        Table[IWL_TFD_RING_SIZE + Index] = Entry;
+}
+
+/*
+ * Send one 802.11 frame to the AP on the BSS queue, at the lowest rate of the band (as mvm does
+ * for frames the firmware's rate table does not cover). The queue must have been enabled with
+ * IwlTxEnableQueue after the station was added. The frame is copied: the caller keeps its buffer.
+ */
+NDIS_STATUS
+IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz)
+{
+    IWL_TX *Tx = &Dev->Tx;
+    ULONG Antenna = IwlTxAntennaFlag(Dev, Dev->Fw);
+    ULONG Rate = Is5Ghz ? (IWL_RATE_6M_PLCP | Antenna) : (IWL_RATE_1M_PLCP | RATE_MCS_CCK_MSK_V1 | Antenna);
+    ULONG Index, Slot, Total;
+    PUCHAR Buffer, FirstTb, Tfd;
+    ULONGLONG BufferPa, FirstTbPa, ScratchPa;
+    NDIS_STATUS Status = NDIS_STATUS_SUCCESS;
+
+    if (!(Tx->QueuesEnabled & (1 << IWL_BSS_QUEUE)))
+        return NDIS_STATUS_FAILURE;
+
+    NdisAcquireSpinLock(&Tx->BssLock);
+    Index = Tx->BssWritePtr;
+    Slot = Index & (IWL_TX_SLOTS - 1);
+    Buffer = (PUCHAR)Tx->Va + IWL_TX_BSS_SLOT_OFFSET + Slot * IWL_TX_SLOT_SIZE;
+    FirstTb = (PUCHAR)Tx->Va + IWL_TX_BSS_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE;
+    Tfd = (PUCHAR)Tx->Va + IWL_TX_BSS_TFD_OFFSET + Index * IWL_TFD_SIZE;
+    BufferPa = Tx->Pa.QuadPart + IWL_TX_BSS_SLOT_OFFSET + Slot * IWL_TX_SLOT_SIZE;
+    FirstTbPa = Tx->Pa.QuadPart + IWL_TX_BSS_FIRST_TB_OFFSET + Slot * IWL_FIRST_TB_STRIDE;
+
+    if (((Tx->BssWritePtr - Tx->BssReadPtr) & (IWL_TFD_RING_SIZE - 1)) >= IWL_TX_SLOTS)
+    {
+        Status = NDIS_STATUS_RESOURCES;
+    }
+    else if (!(Total = IwlBuildTxFrame(Buffer, Frame, Length, StaId, Rate, !Is5Ghz)))
+    {
+        Status = NDIS_STATUS_INVALID_DATA;
+    }
+    else if (!IwlGrabNicAccess(Dev))
+    {
+        Status = NDIS_STATUS_FAILURE;
+    }
+    else
+    {
+        USHORT Sequence = (USHORT)(IWL_QUEUE_TO_SEQ(IWL_BSS_QUEUE) | Index);
+
+        Buffer[2] = (UCHAR)Sequence;
+        Buffer[3] = (UCHAR)(Sequence >> 8);
+        /* dram_lsb_ptr/dram_msb_ptr: the DMA address of the scratch field inside TB 0 */
+        ScratchPa = FirstTbPa + IWL_TX_CMD_HEADER_SIZE + 8;
+        IwlPut32(Buffer + IWL_TX_CMD_HEADER_SIZE + TXP_DRAM_LSB_PTR, (ULONG)ScratchPa);
+        Buffer[IWL_TX_CMD_HEADER_SIZE + TXP_DRAM_MSB_PTR] = (UCHAR)(ScratchPa >> 32);
+
+        RtlCopyMemory(FirstTb, Buffer, IWL_FIRST_TB_SIZE);
+        RtlZeroMemory(Tfd, IWL_TFD_SIZE);
+        IwlTfdAddTb(Tfd, 0, FirstTbPa, IWL_FIRST_TB_SIZE);
+        IwlTfdAddTb(Tfd, 1, BufferPa + IWL_FIRST_TB_SIZE, Total - IWL_FIRST_TB_SIZE);
+        IwlTxUpdateByteCount(Dev, IWL_BSS_QUEUE, Index, Length, StaId);
+
+        Tx->BssWritePtr = (Index + 1) & (IWL_TFD_RING_SIZE - 1);
+        KeMemoryBarrier();
+        IwlWrite32(Dev, IWL_HBUS_TARG_WRPTR, Tx->BssWritePtr | (IWL_BSS_QUEUE << 8));
+        IwlReleaseNicAccess(Dev);
+    }
+    NdisReleaseSpinLock(&Tx->BssLock);
+    return Status;
+}
+
+/*
+ * iwl_mvm_rx_tx_cmd_single and iwl_trans_reclaim: the response to a TX_CMD carries the scheduler
+ * sequence number after the per-frame status; every ring entry below it is done. A frame the
+ * firmware could not send is only logged: the MLME times out and retries.
+ */
+VOID
+IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+{
+    IWL_TX *Tx = &Dev->Tx;
+    USHORT Sequence = (USHORT)(Packet[6] | (Packet[7] << 8));
+    const UCHAR *Resp = Packet + 8;
+    ULONG FrameCount, Status, Ssn, Done, InFlight;
+
+    if (Length < 8 + IWL_TX_RESP_STATUS_OFFSET + 8 || IWL_SEQ_TO_QUEUE(Sequence) != IWL_BSS_QUEUE)
+        return;
+
+    FrameCount = Resp[0];
+    if (Length < 8 + IWL_TX_RESP_STATUS_OFFSET + 4 * FrameCount + 4)
+        return;
+
+    Status = Resp[IWL_TX_RESP_STATUS_OFFSET] | (Resp[IWL_TX_RESP_STATUS_OFFSET + 1] << 8);
+    if ((Status & 0xFF) != 1 && (Status & 0xFF) != 2)
+        DPRINT1("IWL7000: Tx status 0x%04lx for index %u\n", Status, IWL_SEQ_TO_INDEX(Sequence));
+
+    Ssn = (Resp[IWL_TX_RESP_STATUS_OFFSET + 4 * FrameCount] | (Resp[IWL_TX_RESP_STATUS_OFFSET + 4 * FrameCount + 1] << 8)) & 0xFFF;
+    NdisAcquireSpinLock(&Tx->BssLock);
+    Done = ((Ssn & 0xFF) - Tx->BssReadPtr) & (IWL_TFD_RING_SIZE - 1);
+    InFlight = (Tx->BssWritePtr - Tx->BssReadPtr) & (IWL_TFD_RING_SIZE - 1);
+    if (Done <= InFlight)
+        Tx->BssReadPtr = Ssn & 0xFF;
+    else
+        DPRINT1("IWL7000: Tx reclaim to %lu outside %lu..%lu\n", Ssn & 0xFF, Tx->BssReadPtr, Tx->BssWritePtr);
+    NdisReleaseSpinLock(&Tx->BssLock);
 }
 
 VOID

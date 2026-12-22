@@ -59,10 +59,17 @@ IwlPollBitsMask(IWL_DEVICE *Dev, ULONG Reg, ULONG Value, ULONG Mask, ULONG Timeo
     return FALSE;
 }
 
+/*
+ * MAC_ACCESS_REQ is counted: a host command keeps the NIC awake until its response while frames
+ * and register accesses from other threads take and drop their own request.
+ */
 BOOLEAN
 IwlGrabNicAccess(IWL_DEVICE *Dev)
 {
-    IwlSetBit(Dev, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    NdisAcquireSpinLock(&Dev->NicLock);
+    if (Dev->NicAccessCount++ == 0)
+        IwlSetBit(Dev, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    NdisReleaseSpinLock(&Dev->NicLock);
 
     if (!IwlPollBitsMask(Dev, IWL_CSR_GP_CNTRL,
                          IWL_CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN,
@@ -71,6 +78,7 @@ IwlGrabNicAccess(IWL_DEVICE *Dev)
     {
         DPRINT1("IWL7000: timeout waiting for NIC access, GP_CNTRL 0x%08lx\n",
                 IwlRead32(Dev, IWL_CSR_GP_CNTRL));
+        IwlReleaseNicAccess(Dev);
         return FALSE;
     }
 
@@ -80,7 +88,10 @@ IwlGrabNicAccess(IWL_DEVICE *Dev)
 VOID
 IwlReleaseNicAccess(IWL_DEVICE *Dev)
 {
-    IwlClearBit(Dev, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    NdisAcquireSpinLock(&Dev->NicLock);
+    if (Dev->NicAccessCount && --Dev->NicAccessCount == 0)
+        IwlClearBit(Dev, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    NdisReleaseSpinLock(&Dev->NicLock);
 }
 
 static

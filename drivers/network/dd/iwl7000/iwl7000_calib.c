@@ -32,6 +32,13 @@
 #define IWL_PHY_DB_CALIB_CHG_TXP        5
 
 VOID
+IwlPut16(PUCHAR Out, ULONG Value)
+{
+    Out[0] = (UCHAR)Value;
+    Out[1] = (UCHAR)(Value >> 8);
+}
+
+VOID
 IwlPut32(PUCHAR Out, ULONG Value)
 {
     Out[0] = (UCHAR)Value;
@@ -52,6 +59,15 @@ ULONG
 IwlValidChains(ULONG FwChains, ULONG NvmChains)
 {
     return NvmChains ? FwChains & NvmChains : FwChains;
+}
+
+/* The first valid Tx antenna, as the antenna field of rate_n_flags (Linux alternates it per frame) */
+ULONG
+IwlTxAntennaFlag(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+{
+    ULONG TxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
+
+    return (TxAnt & (ULONG)-(LONG)TxAnt) << RATE_MCS_ANT_POS;
 }
 
 static

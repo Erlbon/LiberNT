@@ -44,12 +44,6 @@
 #define PHY_BAND_24                 1
 #define MAC_FILTER_ACCEPT_GRP       0x04
 #define MAC_FILTER_IN_BEACON        0x40
-#define TX_CMD_FLG_BT_DIS           0x1000
-#define TX_CMD_FLG_SEQ_CTL          0x2000
-#define IWL_RATE_1M_PLCP            10
-#define IWL_RATE_6M_PLCP            13
-#define RATE_MCS_CCK_MSK_V1         0x200
-#define RATE_MCS_ANT_POS            14
 #define IWL_SCAN_PRIORITY_EXT_6     6
 #define PHY_RX_CHAIN_DRIVER_FORCE_POS       0
 #define PHY_RX_CHAIN_VALID_POS              1
@@ -81,14 +75,6 @@ static const USHORT IwlChannelNumbers[IWL_NVM_NUM_CHANNELS] =
     100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
     149, 153, 157, 161, 165
 };
-
-static
-VOID
-IwlPut16(PUCHAR Out, ULONG Value)
-{
-    Out[0] = (UCHAR)Value;
-    Out[1] = (UCHAR)(Value >> 8);
-}
 
 /*
  * The frame of iwl_mvm_build_scan_probe: a 24-byte header, an empty SSID element (the firmware
@@ -143,7 +129,6 @@ ULONG
 IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params, PUCHAR Cmd)
 {
     ULONG RxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_RX_CHAIN_POS) & 0xF, Dev->NvmValidRxAnt);
-    ULONG TxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
     ULONG RxChain, Count = 0, Index, Ant, SsidBitmap, FirstIndex = IWL_NVM_NUM_CHANNELS, i;
     PUCHAR Channels = Cmd + SCAN_DATA;
 
@@ -162,7 +147,7 @@ IwlBuildScanCommand(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCA
     IwlPut32(Cmd + SCAN_FILTER_FLAGS, MAC_FILTER_ACCEPT_GRP | MAC_FILTER_IN_BEACON);
 
     /* Linux alternates the Tx antenna per scan; the first valid one is enough for a single scan */
-    Ant = (TxAnt & (ULONG)-(LONG)TxAnt) << RATE_MCS_ANT_POS;
+    Ant = IwlTxAntennaFlag(Dev, Fw);
     for (i = 0; i < 2; i++)
     {
         PUCHAR TxCmd = Cmd + SCAN_TX_CMD + i * SCAN_TX_CMD_SIZE;

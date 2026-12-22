@@ -40,7 +40,7 @@ IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     ULONG TidDisable = 0xFFFF;
     NDIS_STATUS NdisStatus;
 
-    NdisStatus = IwlTxEnableAuxQueue(Dev);
+    NdisStatus = IwlTxEnableQueue(Dev, IWL_AUX_QUEUE, IWL_AUX_FIFO, IWL_AUX_STA_ID, IWL_MAX_TID_COUNT);
     if (NdisStatus != NDIS_STATUS_SUCCESS)
         return NdisStatus;
 

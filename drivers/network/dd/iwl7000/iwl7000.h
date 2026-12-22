@@ -212,8 +212,8 @@
 #define IWL_SCD_WIN_AND_FRAME_LIMIT         ((64) | (64 << 16))
 
 /*
- * Tx queues. Only the host command queue exists at this milestone: DQA queue 0 on FIFO 7
- * (fw/api/txq.h). The queue is a ring of 256 TFDs of which the 32 command slots are used,
+ * Tx queues (DQA numbers from fw/api/txq.h): the host command queue 0 on FIFO 7, the aux queue 1
+ * and the BSS queue 4 on the VO FIFO. Each is a ring of 256 TFDs of which 32 slots are used,
  * the slot being (write pointer & 31), as in the Linux driver.
  */
 #define IWL_NUM_OF_QUEUES           31
@@ -224,7 +224,27 @@
 #define IWL_CMD_FIFO                7
 #define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
 #define IWL_AUX_FIFO                5
-#define IWL_SCD_QUEUECHAIN_SEL      (IWL_SCD_BASE + 0xE8)
+#define IWL_BSS_QUEUE               4           /* IWL_MVM_DQA_BSS_CLIENT_QUEUE: the one queue for every frame to the AP */
+#define IWL_BSS_FIFO                3           /* IWL_MVM_TX_FIFO_VO: management frames go out as AC VO */
+#define IWL_MAX_TID_COUNT           8           /* the TID of management frames */
+#define IWL_SCD_QUEUE_CFG_CMD       0x1D
+#define IWL_SCD_QUEUE_CFG_SIZE      12
+#define IWL_SCD_FRAME_LIMIT         64          /* IWL_FRAME_LIMIT */
+#define IWL_TX_CMD                  0x1C
+#define IWL_TX_CMD_HEADER_SIZE      4           /* struct iwl_cmd_header */
+#define IWL_TX_PARAMS_SIZE          56          /* struct iwl_tx_cmd_v6_params */
+#define IWL_TX_FRAME_OFFSET         (IWL_TX_CMD_HEADER_SIZE + IWL_TX_PARAMS_SIZE)
+#define IWL_TX_RESP_STATUS_OFFSET   36          /* struct iwl_tx_resp_v3: status[] follows frame_ctrl */
+#define IWL_TX_SLOTS                32          /* frames in flight on the BSS queue */
+#define IWL_TX_SLOT_SIZE            2048        /* command header, Tx parameters and the frame */
+#define IWL_BC_ENTRIES              320         /* TFD_QUEUE_BC_SIZE */
+#define IWL_BC_DUP_ENTRIES          64          /* TFD_QUEUE_SIZE_BC_DUP */
+#define TX_CMD_FLG_BT_DIS           0x1000
+#define TX_CMD_FLG_SEQ_CTL          0x2000
+#define IWL_RATE_1M_PLCP            10
+#define IWL_RATE_6M_PLCP            13
+#define RATE_MCS_CCK_MSK_V1         0x200
+#define RATE_MCS_ANT_POS            14
 #define IWL_TFD_RING_SIZE           256
 #define IWL_TFD_SIZE                128
 #define IWL_CMD_SLOTS               32
@@ -241,7 +261,10 @@
 #define IWL_TX_FIRST_TB_OFFSET      (IWL_TX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
 #define IWL_TX_CMD_OFFSET           (IWL_TX_FIRST_TB_OFFSET + IWL_CMD_SLOTS * IWL_FIRST_TB_STRIDE)
 #define IWL_TX_AUX_TFD_OFFSET       (IWL_TX_CMD_OFFSET + IWL_CMD_BUF_SIZE)
-#define IWL_TX_AREA_SIZE            (IWL_TX_AUX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
+#define IWL_TX_BSS_TFD_OFFSET       (IWL_TX_AUX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
+#define IWL_TX_BSS_FIRST_TB_OFFSET  (IWL_TX_BSS_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
+#define IWL_TX_BSS_SLOT_OFFSET      (IWL_TX_BSS_FIRST_TB_OFFSET + IWL_TX_SLOTS * IWL_FIRST_TB_STRIDE)
+#define IWL_TX_AREA_SIZE            (IWL_TX_BSS_SLOT_OFFSET + IWL_TX_SLOTS * IWL_TX_SLOT_SIZE)
 
 #define IWL_WIDE_ID(Group, Opcode)  (((Group) << 8) | (Opcode))
 #define IWL_CMD_TIMEOUT_MS          2000
@@ -280,6 +303,12 @@ typedef struct _IWL_TX
     PUCHAR CmdResp;
     ULONG CmdRespMax;
     ULONG CmdRespLen;
+
+    /* The BSS queue: a ring of 256 TFDs of which IWL_TX_SLOTS are in flight, slot = index & (IWL_TX_SLOTS - 1) */
+    NDIS_SPIN_LOCK BssLock;             /* write and read index, ring entries; the Rx DPC reclaims */
+    ULONG BssWritePtr;
+    ULONG BssReadPtr;
+    ULONG QueuesEnabled;                /* bit n: queue n has had its SCD_QUEUE_CFG */
 } IWL_TX;
 
 /* INIT calibration results, kept to be replayed into the REGULAR image (iwl-phy-db.c) */
@@ -341,6 +370,8 @@ typedef struct _IWL_DEVICE
     PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
     BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
     NDIS_SPIN_LOCK Lock;                /* protects Bss and BssCount: written by the Rx DPC, read by OIDs */
+    NDIS_SPIN_LOCK NicLock;             /* protects NicAccessCount and the MAC_ACCESS_REQ bit */
+    ULONG NicAccessCount;               /* IwlGrabNicAccess calls not yet released */
     IWL_BSS Bss[IWL_MAX_BSS];
     ULONG BssCount;
     KEVENT ScanEvent;                   /* wakes ScanThread */
@@ -389,8 +420,10 @@ NDIS_STATUS IwlWaitInitComplete(IWL_DEVICE *Dev);
 NDIS_STATUS IwlPhyDbSend(IWL_DEVICE *Dev);
 VOID IwlPhyDbFree(IWL_DEVICE *Dev);
 VOID IwlCalibHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
+VOID IwlPut16(PUCHAR Out, ULONG Value);
 VOID IwlPut32(PUCHAR Out, ULONG Value);
 ULONG IwlValidChains(ULONG FwChains, ULONG NvmChains);
+ULONG IwlTxAntennaFlag(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 
 /* iwl7000_oid.c */
 NDIS_STATUS IwlSetGeneralAttributes(IWL_DEVICE *Dev);
@@ -410,7 +443,9 @@ NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
 /* iwl7000_tx.c */
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
-NDIS_STATUS IwlTxEnableAuxQueue(IWL_DEVICE *Dev);
+NDIS_STATUS IwlTxEnableQueue(IWL_DEVICE *Dev, ULONG Queue, ULONG Fifo, ULONG StaId, ULONG Tid);
+NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz);
+VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendMacPower(IWL_DEVICE *Dev);
