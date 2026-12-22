@@ -236,6 +236,8 @@ IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig)
     IwlSetBit(Dev, IWL_CSR_MAC_SHADOW_REG_CTRL, 0x800FFFFF);
 
     InterlockedExchange(&Dev->AliveStatus, 0);
+    Dev->PhyContextAdded = FALSE;
+    Dev->BindingAdded = FALSE;
 
     /* Only the FH_TX interrupt is needed while the sections are copied */
     IwlEnableFwLoadInt(Dev);

@@ -239,6 +239,12 @@
 #define IWL_TX_SLOT_SIZE            2048        /* command header, Tx parameters and the frame */
 #define IWL_BC_ENTRIES              320         /* TFD_QUEUE_BC_SIZE */
 #define IWL_BC_DUP_ENTRIES          64          /* TFD_QUEUE_SIZE_BC_DUP */
+#define PHY_RX_CHAIN_DRIVER_FORCE_POS       0
+#define PHY_RX_CHAIN_VALID_POS              1
+#define PHY_RX_CHAIN_FORCE_SEL_POS          4
+#define PHY_RX_CHAIN_FORCE_MIMO_SEL_POS     7
+#define PHY_RX_CHAIN_CNT_POS                10
+#define PHY_RX_CHAIN_MIMO_CNT_POS           12
 #define TX_CMD_FLG_BT_DIS           0x1000
 #define TX_CMD_FLG_SEQ_CTL          0x2000
 #define IWL_RATE_1M_PLCP            10
@@ -380,6 +386,8 @@ typedef struct _IWL_DEVICE
     IWL_SCAN_PARAMS ScanParams;         /* the queued request, under Lock */
     volatile BOOLEAN StopScanThread;
     BOOLEAN RadioOn;                   /* OID_DOT11_NIC_POWER_STATE as set by the OS; not yet applied to the card */
+    BOOLEAN PhyContextAdded;            /* PHY context 0 exists in the firmware (reset at each firmware start) */
+    BOOLEAN BindingAdded;               /* binding 0 (MAC 0 to PHY 0) exists in the firmware */
     ULONG PacketFilter;                 /* the OS's packet filter; data frames are not received yet */
     ULONG IntMask;
     volatile LONG PendingInta;
@@ -448,6 +456,8 @@ NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR 
 VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);
+NDIS_STATUS IwlAddBinding(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendMacPower(IWL_DEVICE *Dev);
 NDIS_STATUS IwlDisableBeaconFilter(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSendDevicePower(IWL_DEVICE *Dev);

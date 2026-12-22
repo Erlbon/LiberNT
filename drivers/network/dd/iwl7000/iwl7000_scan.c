@@ -45,10 +45,6 @@
 #define MAC_FILTER_ACCEPT_GRP       0x04
 #define MAC_FILTER_IN_BEACON        0x40
 #define IWL_SCAN_PRIORITY_EXT_6     6
-#define PHY_RX_CHAIN_DRIVER_FORCE_POS       0
-#define PHY_RX_CHAIN_VALID_POS              1
-#define PHY_RX_CHAIN_FORCE_SEL_POS          4
-#define PHY_RX_CHAIN_FORCE_MIMO_SEL_POS     7
 #define IWL_SCAN_OFFLOAD_COMPLETED  1
 
 #define IWL_NTFY_RX_PHY             0xC0

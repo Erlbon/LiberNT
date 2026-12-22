@@ -133,3 +133,95 @@ IwlDisableBeaconFilter(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 
     return IwlSendCommand(Dev, IWL_REPLY_BEACON_FILTERING, Cmd, Size, NULL, 0, NULL, 0, NULL);
 }
+
+#define IWL_PHY_CONTEXT_CMD         0x08
+#define IWL_BINDING_CONTEXT_CMD     0x2B
+#define IWL_PHY_CMD_SIZE            36      /* struct iwl_phy_context_cmd_v1 with the 4-byte channel info */
+#define IWL_BINDING_CMD_SIZE        24      /* struct iwl_binding_cmd_v1 */
+#define IWL_CTXT_ACTION_ADD         1
+#define IWL_CTXT_ACTION_MODIFY      2
+#define IWL_CTXT_INVALID            0xFFFFFFFF
+#define IWL_PHY_BAND_5              0
+#define IWL_PHY_BAND_24             1
+#define IWL_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT  39
+#define IWL_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS    48
+
+/*
+ * iwl_mvm_phy_ctxt_cmd_hdr and iwl_mvm_phy_ctxt_cmd_data_v1 for PHY context 0, 20 MHz, one
+ * receive chain counted as mac80211's chanctx gives a station on a non-HT network (static and
+ * dynamic chains 1; antenna diversity is off under the default power scheme). Returns the size.
+ */
+ULONG
+IwlBuildPhyContextCmd(PUCHAR Cmd, const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, ULONG Channel, ULONG Action)
+{
+    ULONG RxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_RX_CHAIN_POS) & 0xF, Dev->NvmValidRxAnt);
+    ULONG TxAnt = IwlValidChains((Fw->PhyConfig >> IWL_FW_PHY_CFG_TX_CHAIN_POS) & 0xF, Dev->NvmValidTxAnt);
+
+    RtlZeroMemory(Cmd, IWL_PHY_CMD_SIZE);
+    IwlPut32(Cmd + 4, Action);
+    Cmd[16] = Channel <= 14 ? IWL_PHY_BAND_24 : IWL_PHY_BAND_5;
+    Cmd[17] = (UCHAR)Channel;
+    IwlPut32(Cmd + 20, TxAnt);
+    IwlPut32(Cmd + 24, (RxAnt << PHY_RX_CHAIN_VALID_POS) | (1 << PHY_RX_CHAIN_CNT_POS) | (1 << PHY_RX_CHAIN_MIMO_CNT_POS));
+    return IWL_PHY_CMD_SIZE;
+}
+
+/*
+ * iwl_mvm_phy_ctxt_add and iwl_mvm_phy_ctxt_changed: the first call adds PHY context 0 on the
+ * channel, later calls move it. The firmware here has neither the ultra high band nor the binding
+ * CDB capability (TLV 30, bits 48 and 39), so the short forms of the channel info and the binding
+ * command are the ones to send; a firmware with either is refused instead of sent a wrong size.
+ */
+NDIS_STATUS
+IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel)
+{
+    UCHAR Cmd[IWL_PHY_CMD_SIZE];
+    NDIS_STATUS Status;
+
+    if (IWL_FW_HAS_BIT(Dev->Fw->Capa, IWL_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS))
+        return NDIS_STATUS_NOT_SUPPORTED;
+
+    IwlBuildPhyContextCmd(Cmd, Dev, Dev->Fw, Channel,
+                          Dev->PhyContextAdded ? IWL_CTXT_ACTION_MODIFY : IWL_CTXT_ACTION_ADD);
+    Status = IwlSendCommand(Dev, IWL_PHY_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, NULL, 0, NULL);
+    if (Status == NDIS_STATUS_SUCCESS)
+        Dev->PhyContextAdded = TRUE;
+    return Status;
+}
+
+/* iwl_mvm_binding_cmd: binding 0 holds MAC context 0 and PHY context 0; the other two MAC slots are unused */
+VOID
+IwlBuildBindingCmd(PUCHAR Cmd)
+{
+    RtlZeroMemory(Cmd, IWL_BINDING_CMD_SIZE);
+    IwlPut32(Cmd + 4, IWL_CTXT_ACTION_ADD);
+    IwlPut32(Cmd + 12, IWL_CTXT_INVALID);
+    IwlPut32(Cmd + 16, IWL_CTXT_INVALID);
+}
+
+/* iwl_mvm_binding_add_vif for the first interface: needs the PHY context. The response is a status word, 0 on success. */
+NDIS_STATUS
+IwlAddBinding(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[IWL_BINDING_CMD_SIZE];
+    ULONG Status = 0;
+    ULONG StatusLength = 0;
+    NDIS_STATUS NdisStatus;
+
+    if (Dev->BindingAdded)
+        return NDIS_STATUS_SUCCESS;
+    if (!Dev->PhyContextAdded || IWL_FW_HAS_BIT(Dev->Fw->Capa, IWL_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT))
+        return NDIS_STATUS_NOT_SUPPORTED;
+
+    IwlBuildBindingCmd(Cmd);
+    NdisStatus = IwlSendCommand(Dev, IWL_BINDING_CONTEXT_CMD, Cmd, sizeof(Cmd), NULL, 0, &Status, sizeof(Status), &StatusLength);
+    if (NdisStatus != NDIS_STATUS_SUCCESS)
+        return NdisStatus;
+    if (StatusLength < sizeof(Status) || Status != 0)
+    {
+        DPRINT1("IWL7000: binding command failed, status 0x%08lx\n", Status);
+        return NDIS_STATUS_FAILURE;
+    }
+    Dev->BindingAdded = TRUE;
+    return NDIS_STATUS_SUCCESS;
+}
