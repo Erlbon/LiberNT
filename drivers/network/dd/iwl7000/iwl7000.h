@@ -235,6 +235,8 @@
 #define IWL_TX_CMD_HEADER_SIZE      4           /* struct iwl_cmd_header */
 #define IWL_TX_PARAMS_SIZE          56          /* struct iwl_tx_cmd_v6_params */
 #define IWL_TX_FRAME_OFFSET         (IWL_TX_CMD_HEADER_SIZE + IWL_TX_PARAMS_SIZE)
+#define IWL_CCMP_HEADER_LENGTH      8
+#define IWL_CCMP_MIC_LENGTH         8
 #define IWL_TX_RESP_STATUS_OFFSET   36          /* struct iwl_tx_resp_v3: status[] follows frame_ctrl */
 #define IWL_TX_SLOTS                32          /* frames in flight on the BSS queue */
 #define IWL_TX_SLOT_SIZE            2048        /* command header, Tx parameters and the frame */
@@ -412,6 +414,14 @@ typedef struct _IWL_KEY_REQUEST
     UCHAR Key[16];
 } IWL_KEY_REQUEST;
 
+/* The pairwise key of a data frame the firmware encrypts: the host puts the CCMP header with Pn in the frame, the key goes in the Tx command */
+typedef struct _IWL_TX_CRYPTO
+{
+    UCHAR Key[16];
+    UCHAR KeyId;
+    ULONGLONG Pn;
+} IWL_TX_CRYPTO;
+
 /* What IwlBuildDataRx makes of a data frame from the AP; the Rx DPC counts each */
 #define IWL_RX_DATA_OK          0
 #define IWL_RX_DATA_IGNORED     1   /* not from the AP, not for us or group, or our own frame echoed */
@@ -502,6 +512,9 @@ typedef struct _IWL_DEVICE
     volatile LONG RxOutstanding;        /* indicated lists nwifi has not returned yet: halt waits for 0 */
     volatile LONG RxData[IWL_RX_DATA_KINDS];    /* data frames by IwlBuildDataRx verdict; [IWL_RX_DATA_OK] = indicated */
     volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware: clear data is refused */
+    BOOLEAN ConnSecure;                 /* the connection is WPA2-PSK: data waits for the pairwise key */
+    UCHAR PtkKey[16];                   /* the pairwise key and its last packet number, under Tx.BssLock; wiped when the connection ends */
+    ULONGLONG PtkPn;
 } IWL_DEVICE;
 
 #define IWL_MLME_IDLE       0
@@ -560,7 +573,7 @@ NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxEnableQueue(IWL_DEVICE *Dev, ULONG Queue, ULONG Fifo, ULONG StaId, ULONG Tid);
-NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz);
+NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect);
 VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
@@ -578,7 +591,9 @@ VOID IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl);
 ULONG IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header);
 ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid, BOOLEAN PairwiseKey, PULONG OutLength);
 BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
-NDIS_STATUS IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
+NDIS_STATUS IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
+BOOLEAN IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
+BOOLEAN IwlDataTxProtect(const UCHAR *Frame, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect);
 NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);
 NDIS_STATUS IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);

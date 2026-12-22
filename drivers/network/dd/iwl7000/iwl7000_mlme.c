@@ -412,8 +412,6 @@ IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header)
 #define IWL_RX_STATUS_MIC_OK        0x40        /* RX_MPDU_RES_STATUS_MIC_OK, fw_api_rx.h */
 #define IWL_RX_STATUS_ENC_MASK      0x700       /* RX_MPDU_RES_STATUS_SEC_ENC_MSK */
 #define IWL_RX_STATUS_ENC_CCM       0x200       /* RX_MPDU_RES_STATUS_SEC_CCM_ENC */
-#define IWL_CCMP_HEADER_LENGTH      8
-#define IWL_CCMP_MIC_LENGTH         8
 
 /*
  * A data frame from the AP, as the 7000 ucode hands it over (a decrypted frame keeps its CCMP header
@@ -461,15 +459,30 @@ IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const
 }
 
 /*
- * What the miniport sends before keys exist: nwifi's EAPOL frame, a non-QoS To-DS data frame from
- * this station to the AP with the EAPOL LLC/SNAP header. Nothing else goes out unprotected.
+ * What the miniport sends: nwifi's data frame, a non-QoS, unprotected To-DS data frame from this
+ * station to the AP with an LLC/SNAP header. Nothing else goes out.
  */
 BOOLEAN
-IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid)
+IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid)
 {
     return Length >= IWL_HDR_SIZE_NONQOS + sizeof(IwlEapolSnap) && Frame[0] == IWL_FC_DATA && Frame[1] == 0x01 &&
-           RtlEqualMemory(Frame + 4, Bssid, 6) && RtlEqualMemory(Frame + 10, Own, 6) &&
-           RtlEqualMemory(Frame + IWL_HDR_SIZE_NONQOS, IwlEapolSnap, sizeof(IwlEapolSnap));
+           RtlEqualMemory(Frame + 4, Bssid, 6) && RtlEqualMemory(Frame + 10, Own, 6);
+}
+
+/*
+ * How a frame IwlDataTxOk took leaves: EAPOL in the clear (nwifi sends it exempt from encryption),
+ * other data encrypted with the pairwise key once there is one. On a secure connection data before
+ * the key is refused (returns FALSE) so nothing leaks in the clear; an open connection sends in the clear.
+ */
+BOOLEAN
+IwlDataTxProtect(const UCHAR *Frame, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect)
+{
+    *Protect = FALSE;
+    if (RtlEqualMemory(Frame + IWL_HDR_SIZE_NONQOS, IwlEapolSnap, sizeof(IwlEapolSnap)))
+        return TRUE;
+    if (PairwiseKey)
+        *Protect = TRUE;
+    return PairwiseKey || !Secure;
 }
 
 /* ---- the connect thread: needs the NT kernel and the card, built only ---- */
@@ -687,7 +700,7 @@ IwlAuthenticate(IWL_DEVICE *Dev, const IWL_CONNECTION *Conn)
     {
         if (IwlProtectSession(Dev) != NDIS_STATUS_SUCCESS)
             return FALSE;
-        if (IwlTxFrame(Dev, Frame, Size, IWL_AP_STA_ID, Conn->Bss.Channel > 14) != NDIS_STATUS_SUCCESS)
+        if (IwlTxFrame(Dev, Frame, Size, IWL_AP_STA_ID, Conn->Bss.Channel > 14, FALSE) != NDIS_STATUS_SUCCESS)
             return FALSE;
         if (IwlWaitFrame(Dev, Conn->Bss.Bssid, IWL_FC_AUTH, IWL_FC_AUTH, IWL_AUTH_TIMEOUT_MS, Response, &Length))
         {
@@ -712,7 +725,7 @@ IwlAssociate(IWL_DEVICE *Dev, IWL_CONNECTION *Conn)
     {
         if (IwlProtectSession(Dev) != NDIS_STATUS_SUCCESS)
             return FALSE;
-        if (IwlTxFrame(Dev, Conn->Request, Conn->RequestLength, IWL_AP_STA_ID, Conn->Bss.Channel > 14) != NDIS_STATUS_SUCCESS)
+        if (IwlTxFrame(Dev, Conn->Request, Conn->RequestLength, IWL_AP_STA_ID, Conn->Bss.Channel > 14, FALSE) != NDIS_STATUS_SUCCESS)
             return FALSE;
         if (IwlWaitFrame(Dev, Conn->Bss.Bssid, IWL_FC_ASSOC_RESPONSE, IWL_FC_REASSOC_RESPONSE, IWL_ASSOC_TIMEOUT_MS,
                          Conn->Response, &Conn->ResponseLength))
@@ -768,7 +781,7 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
             UCHAR Frame[26];
             ULONG Size = IwlBuildDeauthFrame(Frame, Dev->MacAddress, Dev->ConnBssid, IWL_REASON_LEAVING);
 
-            IwlTxFrame(Dev, Frame, Size, IWL_AP_STA_ID, Dev->ConnChannel > 14);
+            IwlTxFrame(Dev, Frame, Size, IWL_AP_STA_ID, Dev->ConnChannel > 14, FALSE);
             NdisMSleep(IWL_DEAUTH_SETTLE_US);   /* the frame must be out before the station goes: there is no Tx flush yet */
         }
         IwlRemoveApSta(Dev);
@@ -776,7 +789,10 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
     }
     IwlUnprotectSession(Dev);
     IwlSetMacContext(Dev, NULL, NULL);
+    NdisAcquireSpinLock(&Dev->Tx.BssLock);
     InterlockedExchange(&Dev->PairwiseKey, 0);
+    RtlSecureZeroMemory(Dev->PtkKey, sizeof(Dev->PtkKey));
+    NdisReleaseSpinLock(&Dev->Tx.BssLock);
     InterlockedExchange(&Dev->MlmeState, IWL_MLME_IDLE);
 }
 
@@ -898,6 +914,7 @@ IwlConnect(IWL_DEVICE *Dev)
     }
     else
     {
+        Dev->ConnSecure = Secure;
         InterlockedExchange(&Dev->MlmeState, IWL_MLME_CONNECTED);
         IwlIndicateAssociationComplete(Dev, Conn, Secure);
         IwlIndicateConnectionComplete(Dev, DOT11_CONNECTION_STATUS_SUCCESS);
@@ -970,20 +987,24 @@ IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
 }
 
 /*
- * nwifi's EAPOL frame to the AP. It goes straight to the Tx ring from the caller's thread, which is
- * safe because nwifi sends the handshake frames only between steps of the connect thread; a command
- * in flight makes IwlTxFrame's register access unsafe, so the frame is refused then (RESOURCES).
+ * nwifi's data frame (EAPOL included) to the AP. It goes straight to the Tx ring from the caller's
+ * thread; a command in flight makes IwlTxFrame's register access unsafe, so the frame is refused then
+ * (RESOURCES, and the sender backs off). A full ring is RESOURCES too.
  */
 NDIS_STATUS
-IwlTxEapol(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
+IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
 {
+    BOOLEAN Protect;
+
     if (Dev->MlmeState != IWL_MLME_CONNECTED)
         return NDIS_STATUS_INVALID_STATE;
-    if (!IwlEapolTxOk(Frame, Length, Dev->MacAddress, Dev->ConnBssid))
+    if (!IwlDataTxOk(Frame, Length, Dev->MacAddress, Dev->ConnBssid))
         return NDIS_STATUS_NOT_SUPPORTED;
+    if (!IwlDataTxProtect(Frame, Dev->ConnSecure, Dev->PairwiseKey != 0, &Protect))
+        return NDIS_STATUS_INVALID_STATE;
     if (Dev->Tx.CmdPending)
         return NDIS_STATUS_RESOURCES;
-    return IwlTxFrame(Dev, Frame, Length, IWL_AP_STA_ID, Dev->ConnChannel > 14);
+    return IwlTxFrame(Dev, Frame, Length, IWL_AP_STA_ID, Dev->ConnChannel > 14, Protect);
 }
 
 /*
@@ -1039,7 +1060,13 @@ IwlMlmeProcess(IWL_DEVICE *Dev)
     {
         Dev->KeyStatus = Dev->MlmeState == IWL_MLME_CONNECTED ? IwlSetStaKey(Dev, &Dev->KeyRequest) : NDIS_STATUS_INVALID_STATE;
         if (Dev->KeyStatus == NDIS_STATUS_SUCCESS && !Dev->KeyRequest.Group)
+        {
+            NdisAcquireSpinLock(&Dev->Tx.BssLock);
+            RtlCopyMemory(Dev->PtkKey, Dev->KeyRequest.Key, sizeof(Dev->PtkKey));
+            Dev->PtkPn = 0;
             InterlockedExchange(&Dev->PairwiseKey, 1);
+            NdisReleaseSpinLock(&Dev->Tx.BssLock);
+        }
         KeSetEvent(&Dev->KeyDone, IO_NETWORK_INCREMENT, FALSE);
     }
 

@@ -291,6 +291,7 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 #define PM_FRAME_MGMT               2
 #define PM_FRAME_ASSOC              3
 #define TX_CMD_OFFLD_MH_SIZE        8
+#define TX_CMD_SEC_CCM              0x02
 
 /* struct iwl_tx_cmd_v6_params offsets */
 #define TXP_LEN                     0
@@ -298,6 +299,8 @@ IwlTxHandleResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
 #define TXP_FLAGS                   4
 #define TXP_RATE_N_FLAGS            12
 #define TXP_STA_ID                  16
+#define TXP_SEC_CTL                 17
+#define TXP_KEY                     20
 #define TXP_LIFE_TIME               40
 #define TXP_DRAM_LSB_PTR            44
 #define TXP_DRAM_MSB_PTR            48
@@ -317,7 +320,8 @@ const UCHAR IwlEapolSnap[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
  * that do not fit). The sequence number and the scratch address are the caller's.
  */
 ULONG
-IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULONG RateNFlags, BOOLEAN Band24)
+IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULONG RateNFlags, BOOLEAN Band24,
+                const IWL_TX_CRYPTO *Crypto)
 {
     PUCHAR Params = Slot + IWL_TX_CMD_HEADER_SIZE;
     BOOLEAN Mgmt = (Frame[0] & 0x0C) == 0x00;
@@ -332,7 +336,8 @@ IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULON
     if (Data && (Subtype & 0x80))
         HeaderLength += 2;
     if ((!Mgmt && !Data) || Length < HeaderLength || (HeaderLength & 3) ||
-        IWL_TX_FRAME_OFFSET + Length > IWL_TX_SLOT_SIZE)
+        IWL_TX_FRAME_OFFSET + Length + (Crypto ? IWL_CCMP_HEADER_LENGTH : 0) > IWL_TX_SLOT_SIZE ||
+        (Crypto && (!Data || (Frame[1] & 0x40))))
         return 0;
 
     if (!(Frame[4] & 1))
@@ -353,7 +358,7 @@ IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULON
 
     RtlZeroMemory(Slot, IWL_TX_FRAME_OFFSET);
     Slot[0] = IWL_TX_CMD;
-    IwlPut16(Params + TXP_LEN, Length);
+    IwlPut16(Params + TXP_LEN, Length + (Crypto ? IWL_CCMP_HEADER_LENGTH : 0));
     IwlPut16(Params + TXP_OFFLOAD_ASSIST, (HeaderLength / 2) << TX_CMD_OFFLD_MH_SIZE);
     IwlPut32(Params + TXP_FLAGS, Flags);
     IwlPut32(Params + TXP_RATE_N_FLAGS, RateNFlags);
@@ -363,12 +368,33 @@ IwlBuildTxFrame(PUCHAR Slot, const UCHAR *Frame, ULONG Length, UCHAR StaId, ULON
     Params[TXP_DATA_RETRY_LIMIT] = IWL_DEFAULT_TX_RETRY;
     Params[TXP_TID_TSPEC] = Data ? IWL_TID_NON_QOS : IWL_MAX_TID_COUNT;
     IwlPut16(Params + TXP_PM_FRAME_TIMEOUT, Pm);
+    if (Crypto)
+    {
+        PUCHAR Out = Slot + IWL_TX_FRAME_OFFSET;
+
+        Params[TXP_SEC_CTL] = TX_CMD_SEC_CCM;
+        RtlCopyMemory(Params + TXP_KEY, Crypto->Key, sizeof(Crypto->Key));
+        RtlCopyMemory(Out, Frame, HeaderLength);
+        Out[1] |= 0x40;
+        Out += HeaderLength;
+        /* iwl_mvm_set_tx_cmd_pn: the CCMP header, packet number little-endian around the key id byte */
+        Out[0] = (UCHAR)Crypto->Pn;
+        Out[1] = (UCHAR)(Crypto->Pn >> 8);
+        Out[2] = 0;
+        Out[3] = (UCHAR)(0x20 | (Crypto->KeyId << 6));
+        Out[4] = (UCHAR)(Crypto->Pn >> 16);
+        Out[5] = (UCHAR)(Crypto->Pn >> 24);
+        Out[6] = (UCHAR)(Crypto->Pn >> 32);
+        Out[7] = (UCHAR)(Crypto->Pn >> 40);
+        RtlCopyMemory(Out + IWL_CCMP_HEADER_LENGTH, Frame + HeaderLength, Length - HeaderLength);
+        return IWL_TX_FRAME_OFFSET + Length + IWL_CCMP_HEADER_LENGTH;
+    }
     RtlCopyMemory(Slot + IWL_TX_FRAME_OFFSET, Frame, Length);
     return IWL_TX_FRAME_OFFSET + Length;
 }
 
 /*
- * iwl_txq_gen1_update_byte_cnt_tbl for a frame without firmware encryption: the 7000 family
+ * iwl_txq_gen1_update_byte_cnt_tbl: Length includes the CCMP header and MIC of a protected frame; the 7000 family
  * counts in dwords, and the first 64 entries are duplicated after the ring.
  */
 static
@@ -383,15 +409,28 @@ IwlTxUpdateByteCount(IWL_DEVICE *Dev, ULONG Queue, ULONG Index, ULONG Length, UC
         Table[IWL_TFD_RING_SIZE + Index] = Entry;
 }
 
+/* The next packet number is taken under Tx.BssLock, in the order the frames enter the ring, as the AP's replay check needs */
+static
+const IWL_TX_CRYPTO *
+IwlNextCrypto(IWL_DEVICE *Dev, IWL_TX_CRYPTO *Crypto)
+{
+    RtlCopyMemory(Crypto->Key, Dev->PtkKey, sizeof(Crypto->Key));
+    Crypto->KeyId = 0;
+    Crypto->Pn = ++Dev->PtkPn;
+    return Crypto;
+}
+
 /*
  * Send one 802.11 frame to the AP on the BSS queue, at the lowest rate of the band (as mvm does
  * for frames the firmware's rate table does not cover). The queue must have been enabled with
  * IwlTxEnableQueue after the station was added. The frame is copied: the caller keeps its buffer.
+ * Protect: a data frame the firmware encrypts with the pairwise key (INVALID_STATE without one).
  */
 NDIS_STATUS
-IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz)
+IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLEAN Is5Ghz, BOOLEAN Protect)
 {
     IWL_TX *Tx = &Dev->Tx;
+    IWL_TX_CRYPTO Crypto;
     ULONG Antenna = IwlTxAntennaFlag(Dev, Dev->Fw);
     ULONG Rate = Is5Ghz ? (IWL_RATE_6M_PLCP | Antenna) : (IWL_RATE_1M_PLCP | RATE_MCS_CCK_MSK_V1 | Antenna);
     ULONG Index, Slot, Total;
@@ -415,7 +454,11 @@ IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLE
     {
         Status = NDIS_STATUS_RESOURCES;
     }
-    else if (!(Total = IwlBuildTxFrame(Buffer, Frame, Length, StaId, Rate, !Is5Ghz)))
+    else if (Protect && !Dev->PairwiseKey)
+    {
+        Status = NDIS_STATUS_INVALID_STATE;
+    }
+    else if (!(Total = IwlBuildTxFrame(Buffer, Frame, Length, StaId, Rate, !Is5Ghz, Protect ? IwlNextCrypto(Dev, &Crypto) : NULL)))
     {
         Status = NDIS_STATUS_INVALID_DATA;
     }
@@ -438,7 +481,7 @@ IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLE
         RtlZeroMemory(Tfd, IWL_TFD_SIZE);
         IwlTfdAddTb(Tfd, 0, FirstTbPa, IWL_FIRST_TB_SIZE);
         IwlTfdAddTb(Tfd, 1, BufferPa + IWL_FIRST_TB_SIZE, Total - IWL_FIRST_TB_SIZE);
-        IwlTxUpdateByteCount(Dev, IWL_BSS_QUEUE, Index, Length, StaId);
+        IwlTxUpdateByteCount(Dev, IWL_BSS_QUEUE, Index, Total - IWL_TX_FRAME_OFFSET + (Protect ? IWL_CCMP_MIC_LENGTH : 0), StaId);
 
         Tx->BssWritePtr = (Index + 1) & (IWL_TFD_RING_SIZE - 1);
         KeMemoryBarrier();
@@ -446,6 +489,7 @@ IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR StaId, BOOLE
         IwlReleaseNicAccess(Dev);
     }
     NdisReleaseSpinLock(&Tx->BssLock);
+    RtlSecureZeroMemory(&Crypto, sizeof(Crypto));
     return Status;
 }
 

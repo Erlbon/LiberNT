@@ -403,11 +403,11 @@ IwlMiniportSendNetBufferLists(
     IWL_DEVICE *Dev = MiniportAdapterContext;
     PNET_BUFFER_LIST Nbl;
     PNET_BUFFER Nb;
-    UCHAR Frame[IWL_MLME_FRAME_MAX];
+    UCHAR Frame[IWL_TX_SLOT_SIZE];
 
     UNREFERENCED_PARAMETER(PortNumber);
 
-    /* until the data path (M6) only nwifi's EAPOL frames go out; they come as 802.11 frames, one buffer per list */
+    /* nwifi sends 802.11 frames (EAPOL and data), one buffer per list; IwlTxData refuses what does not fit a Tx slot */
     for (Nbl = NetBufferLists; Nbl; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl))
     {
         NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_SUCCESS;
@@ -433,7 +433,7 @@ IwlMiniportSendNetBufferLists(
                     Copied += Chunk;
                 }
             }
-            NET_BUFFER_LIST_STATUS(Nbl) = Copied == Length && Length ? IwlTxEapol(Dev, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
+            NET_BUFFER_LIST_STATUS(Nbl) = Copied == Length && Length ? IwlTxData(Dev, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
             if (NET_BUFFER_LIST_STATUS(Nbl) != NDIS_STATUS_SUCCESS)
                 break;
         }
