@@ -14,7 +14,9 @@
 #define IWL_UCODE_TLV_FLAGS         18
 #define IWL_UCODE_TLV_SEC_RT        19
 #define IWL_UCODE_TLV_SEC_INIT      20
+#define IWL_UCODE_TLV_DEF_CALIB     22
 #define IWL_UCODE_TLV_PHY_SKU       23
+#define IWL_UCODE_TLV_ENABLED_CAPABILITIES  30
 #define IWL_UCODE_TLV_NUM_OF_CPU    27
 #define IWL_UCODE_TLV_PAGING        32
 
@@ -94,6 +96,24 @@ IwlParseFirmware(
                 if (TlvLength != 4)
                     return -1;
                 Fw->PhyConfig = IwlLe32(Data);
+                break;
+
+            case IWL_UCODE_TLV_DEF_CALIB:
+                /* The file also has an entry for the WoWLAN image, which is not used */
+                if (TlvLength != 12)
+                    return -1;
+                if (IwlLe32(Data) < IwlUcodeTypeMax)
+                {
+                    Fw->DefaultCalib[IwlLe32(Data)].FlowTrigger = IwlLe32(Data + 4);
+                    Fw->DefaultCalib[IwlLe32(Data)].EventTrigger = IwlLe32(Data + 8);
+                }
+                break;
+
+            case IWL_UCODE_TLV_ENABLED_CAPABILITIES:
+                if (TlvLength != 8)
+                    return -1;
+                if (IwlLe32(Data) < IWL_FW_CAPA_WORDS)
+                    Fw->Capa[IwlLe32(Data)] |= IwlLe32(Data + 4);
                 break;
 
             case IWL_UCODE_TLV_SEC_RT:
