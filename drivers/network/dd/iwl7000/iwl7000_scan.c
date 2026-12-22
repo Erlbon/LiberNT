@@ -55,6 +55,14 @@
 #define RX_MPDU_RES_STATUS_OVERRUN_OK   0x2
 #define IWL_FC_BEACON               0x80        /* frame control byte 0 without the version bits */
 #define IWL_FC_PROBE_RESPONSE       0x50
+#define IWL_FC_ASSOC_RESPONSE       0x10
+#define IWL_FC_REASSOC_RESPONSE     0x30
+#define IWL_FC_DISASSOC             0xA0
+#define IWL_FC_AUTH                 0xB0
+#define IWL_FC_DEAUTH               0xC0
+#define IWL_FC_DATA                 0x08
+#define IWL_FC_QOS_DATA             0x88
+#define IWL_HDR_SIZE_NONQOS         24
 #define IWL_PROBE_RESP_IES          36          /* 24-byte header plus timestamp, interval and capability */
 
 #define IWL_NVM_CHANNEL_VALID       0x0001
@@ -283,7 +291,80 @@ IwlUpdateBss(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength, ULONG Chann
 }
 
 /*
- * iwl_mvm_rx_rx_mpdu, reduced to what a scan needs: log beacons and probe responses with good CRC and keep them in the BSS cache.
+ * The frames the connect code (M5e) waits for: authentication, (re)association response,
+ * deauthentication and disassociation, and data frames (EAPOL), when addressed to this station.
+ * Everything is kept as received, including the header; a full queue drops the newest frame.
+ */
+static
+BOOLEAN
+IwlIsMlmeFrame(const IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength)
+{
+    ULONG Fc = Frame[0] & 0xFC;
+
+    if (FrameLength < IWL_HDR_SIZE_NONQOS || !RtlEqualMemory(Frame + 4, Dev->MacAddress, 6))
+        return FALSE;
+    return Fc == IWL_FC_AUTH || Fc == IWL_FC_ASSOC_RESPONSE || Fc == IWL_FC_REASSOC_RESPONSE ||
+           Fc == IWL_FC_DISASSOC || Fc == IWL_FC_DEAUTH || Fc == IWL_FC_DATA || Fc == IWL_FC_QOS_DATA;
+}
+
+static
+VOID
+IwlQueueMlmeFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG FrameLength)
+{
+    IWL_MLME_RX *Slot;
+
+    if (FrameLength > IWL_MLME_FRAME_MAX)
+    {
+        DPRINT1("IWL7000: %lu-byte frame for the MLME dropped, too long\n", FrameLength);
+        return;
+    }
+
+    NdisAcquireSpinLock(&Dev->Lock);
+    if (Dev->MlmeCount < IWL_MLME_RX_SLOTS)
+    {
+        Slot = &Dev->MlmeRx[(Dev->MlmeHead + Dev->MlmeCount++) % IWL_MLME_RX_SLOTS];
+        Slot->Length = FrameLength;
+        RtlCopyMemory(Slot->Data, Frame, FrameLength);
+    }
+    else
+        DPRINT1("IWL7000: MLME frame queue full, frame dropped\n");
+    NdisReleaseSpinLock(&Dev->Lock);
+}
+
+/* The oldest queued frame: copies it to Buffer and returns its length, or 0 when there is none */
+ULONG
+IwlMlmeGetFrame(IWL_DEVICE *Dev, PUCHAR Buffer)
+{
+    ULONG Length = 0;
+
+    NdisAcquireSpinLock(&Dev->Lock);
+    if (Dev->MlmeCount)
+    {
+        IWL_MLME_RX *Slot = &Dev->MlmeRx[Dev->MlmeHead];
+
+        Length = Slot->Length;
+        RtlCopyMemory(Buffer, Slot->Data, Length);
+        Dev->MlmeHead = (Dev->MlmeHead + 1) % IWL_MLME_RX_SLOTS;
+        Dev->MlmeCount--;
+    }
+    NdisReleaseSpinLock(&Dev->Lock);
+    return Length;
+}
+
+VOID
+IwlMlmeFlushFrames(IWL_DEVICE *Dev)
+{
+    NdisAcquireSpinLock(&Dev->Lock);
+    Dev->MlmeHead = 0;
+    Dev->MlmeCount = 0;
+    NdisReleaseSpinLock(&Dev->Lock);
+}
+
+/*
+ * iwl_mvm_rx_rx_mpdu, reduced to what scanning and connecting need: keep beacons and probe responses
+ * with good CRC in the BSS cache, and queue the frames the MLME waits for. The 7000 family hands the
+ * frame over as the air has it (a frame the firmware decrypted keeps its CCMP header and MIC, which
+ * the data path of M6 has to strip).
  * Payload: iwl_rx_mpdu_res_start (le16 byte_count, le16 assist), the frame, le32 status.
  */
 static
@@ -302,7 +383,7 @@ IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         return;
 
     FrameLength = Res[0] | (Res[1] << 8);
-    if (8 + 4 + FrameLength + 4 > Length || FrameLength < IWL_PROBE_RESP_IES)
+    if (8 + 4 + FrameLength + 4 > Length || FrameLength < IWL_HDR_SIZE_NONQOS)
         return;
 
     Status = Frame[FrameLength] | (Frame[FrameLength + 1] << 8) | (Frame[FrameLength + 2] << 16) |
@@ -312,7 +393,12 @@ IwlHandleRxMpdu(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         return;
 
     FrameControl = Frame[0] & 0xFC;
-    if (FrameControl != IWL_FC_BEACON && FrameControl != IWL_FC_PROBE_RESPONSE)
+    if (IwlIsMlmeFrame(Dev, Frame, FrameLength))
+    {
+        IwlQueueMlmeFrame(Dev, Frame, FrameLength);
+        return;
+    }
+    if ((FrameControl != IWL_FC_BEACON && FrameControl != IWL_FC_PROBE_RESPONSE) || FrameLength < IWL_PROBE_RESP_IES)
         return;
 
     /* the SSID element is the first one after the 12 fixed bytes */

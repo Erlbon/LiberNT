@@ -365,6 +365,15 @@ typedef struct _IWL_BSS
     UCHAR Ies[IWL_MAX_BSS_IES];
 } IWL_BSS;
 
+#define IWL_MLME_RX_SLOTS   8
+#define IWL_MLME_FRAME_MAX  1024
+
+typedef struct _IWL_MLME_RX
+{
+    ULONG Length;
+    UCHAR Data[IWL_MLME_FRAME_MAX];
+} IWL_MLME_RX;
+
 /* What the firmware needs to treat the MAC as associated (struct iwl_mac_data_sta); the timing comes from the AP's beacon */
 typedef struct _IWL_MAC_ASSOC
 {
@@ -417,6 +426,9 @@ typedef struct _IWL_DEVICE
     UCHAR RxPhyInfo[IWL_RX_PHY_INFO_SIZE];  /* last REPLY_RX_PHY_CMD payload, valid for the next REPLY_RX_MPDU_CMD */
     volatile LONG ScanStatus;           /* 0 = running, else the status of SCAN_OFFLOAD_COMPLETE (1 = completed, 2 = aborted) */
     IWL_PHY_DB PhyDb;
+    IWL_MLME_RX MlmeRx[IWL_MLME_RX_SLOTS];  /* frames for the connect code, a ring under Lock */
+    ULONG MlmeHead;
+    ULONG MlmeCount;
 } IWL_DEVICE;
 
 /* iwl7000_load.c */
@@ -469,6 +481,8 @@ NDIS_STATUS IwlTxFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, UCHAR 
 VOID IwlTxHandleTxResponse(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlAddMacContext(IWL_DEVICE *Dev);
+ULONG IwlMlmeGetFrame(IWL_DEVICE *Dev, PUCHAR Buffer);
+VOID IwlMlmeFlushFrames(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSetMacContext(IWL_DEVICE *Dev, const UCHAR *Bssid, const IWL_MAC_ASSOC *Assoc);
 NDIS_STATUS IwlSetApSta(IWL_DEVICE *Dev, const UCHAR *Bssid, ULONG Aid, BOOLEAN Update);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);
