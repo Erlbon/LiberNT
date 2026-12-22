@@ -49,6 +49,11 @@ typedef struct _IWL_FW_IMAGE
 /* Capability bit n (IWL_UCODE_TLV_CAPA_*) is bit (n % 32) of Capa[n / 32]; only those below 128 are kept */
 #define IWL_FW_CAPA_WORDS           4
 #define IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT 67
+#define IWL_UCODE_TLV_CAPA_UMAC_SCAN        2
+
+/* API flag n (IWL_UCODE_TLV_API_*) is bit (n % 32) of Api[n / 32] */
+#define IWL_UCODE_TLV_API_STA_TYPE          30
+#define IWL_FW_HAS_BIT(Words, Bit)          ((((Words)[(Bit) / 32]) >> ((Bit) % 32)) & 1)
 
 #define IWL_FW_PHY_CFG_TX_CHAIN_POS 16
 #define IWL_FW_PHY_CFG_RX_CHAIN_POS 20
@@ -66,6 +71,7 @@ typedef struct _IWL_FIRMWARE
     ULONG Flags;
     ULONG PhyConfig;
     ULONG Capa[IWL_FW_CAPA_WORDS];
+    ULONG Api[IWL_FW_CAPA_WORDS];
     IWL_FW_CALIB DefaultCalib[IwlUcodeTypeMax];
     IWL_FW_IMAGE Images[IwlUcodeTypeMax];
 } IWL_FIRMWARE;

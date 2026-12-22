@@ -16,6 +16,7 @@
 #define IWL_UCODE_TLV_SEC_INIT      20
 #define IWL_UCODE_TLV_DEF_CALIB     22
 #define IWL_UCODE_TLV_PHY_SKU       23
+#define IWL_UCODE_TLV_API_CHANGES_SET       29
 #define IWL_UCODE_TLV_ENABLED_CAPABILITIES  30
 #define IWL_UCODE_TLV_NUM_OF_CPU    27
 #define IWL_UCODE_TLV_PAGING        32
@@ -107,6 +108,13 @@ IwlParseFirmware(
                     Fw->DefaultCalib[IwlLe32(Data)].FlowTrigger = IwlLe32(Data + 4);
                     Fw->DefaultCalib[IwlLe32(Data)].EventTrigger = IwlLe32(Data + 8);
                 }
+                break;
+
+            case IWL_UCODE_TLV_API_CHANGES_SET:
+                if (TlvLength != 8)
+                    return -1;
+                if (IwlLe32(Data) < IWL_FW_CAPA_WORDS)
+                    Fw->Api[IwlLe32(Data)] |= IwlLe32(Data + 4);
                 break;
 
             case IWL_UCODE_TLV_ENABLED_CAPABILITIES:

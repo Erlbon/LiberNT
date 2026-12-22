@@ -119,6 +119,8 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("DQA enable", IwlSendDqaEnable(Dev));
+    if (Status == NDIS_STATUS_SUCCESS)
+        Status = IwlStep("aux station", IwlAddAuxSta(Dev, Fw));
 
     IwlStopDevice(Dev);
     return Status;

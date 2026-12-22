@@ -218,6 +218,9 @@
 #define IWL_NUM_OF_QUEUES           31
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
+#define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
+#define IWL_AUX_FIFO                5
+#define IWL_SCD_QUEUECHAIN_SEL      (IWL_SCD_BASE + 0xE8)
 #define IWL_TFD_RING_SIZE           256
 #define IWL_TFD_SIZE                128
 #define IWL_CMD_SLOTS               32
@@ -233,7 +236,8 @@
 #define IWL_TX_TFD_OFFSET           (IWL_TX_BC_OFFSET + IWL_BC_TABLES_SIZE)
 #define IWL_TX_FIRST_TB_OFFSET      (IWL_TX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
 #define IWL_TX_CMD_OFFSET           (IWL_TX_FIRST_TB_OFFSET + IWL_CMD_SLOTS * IWL_FIRST_TB_STRIDE)
-#define IWL_TX_AREA_SIZE            (IWL_TX_CMD_OFFSET + IWL_CMD_BUF_SIZE)
+#define IWL_TX_AUX_TFD_OFFSET       (IWL_TX_CMD_OFFSET + IWL_CMD_BUF_SIZE)
+#define IWL_TX_AREA_SIZE            (IWL_TX_AUX_TFD_OFFSET + IWL_TFD_RING_SIZE * IWL_TFD_SIZE)
 
 #define IWL_WIDE_ID(Group, Opcode)  (((Group) << 8) | (Opcode))
 #define IWL_CMD_TIMEOUT_MS          2000
@@ -341,6 +345,8 @@ NDIS_STATUS IwlReadNvm(IWL_DEVICE *Dev);
 /* iwl7000_tx.c */
 NDIS_STATUS IwlTxInit(IWL_DEVICE *Dev);
 NDIS_STATUS IwlTxStart(IWL_DEVICE *Dev);
+NDIS_STATUS IwlTxEnableAuxQueue(IWL_DEVICE *Dev);
+NDIS_STATUS IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 VOID IwlTxFree(IWL_DEVICE *Dev);
 NDIS_STATUS IwlSendCommand(IWL_DEVICE *Dev, ULONG CmdId, const VOID *Data, ULONG Length,
                            const VOID *Data2, ULONG Length2,

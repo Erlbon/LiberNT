@@ -1,0 +1,68 @@
+/*
+ * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
+ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * PURPOSE:     Station table commands, ported from the Linux mvm/sta.c
+ * COPYRIGHT:   Copyright 2026 Erlbon
+ */
+
+#include "iwl7000.h"
+
+#define IWL_ADD_STA_CMD         0x18
+#define IWL_ADD_STA_SUCCESS     0x1
+#define IWL_ADD_STA_STATUS_MASK 0xFF
+#define IWL_STA_AUX_ACTIVITY    4
+#define IWL_AUX_STA_ID          0           /* the first free station id, which is what Linux picks on a fresh firmware */
+
+/*
+ * ADD_STA_CMD_API_S_VER_7 is 44 bytes; with API_STA_TYPE the firmware wants the 48-byte version 10,
+ * which has the same layout up to tfd_queue_msk and puts station_type in the high byte of the
+ * 16-bit sleep_state_flags of version 7.
+ */
+#define IWL_ADD_STA_CMD_V7_SIZE 44
+#define IWL_ADD_STA_CMD_SIZE    48
+#define IWL_ADD_STA_TID_DISABLE 2
+#define IWL_ADD_STA_STA_ID      16
+#define IWL_ADD_STA_STATION_TYPE 35
+#define IWL_ADD_STA_TFD_MSK     40
+
+/*
+ * iwl_mvm_add_aux_sta: the station the scan and remain-on-channel frames belong to. Its queue is
+ * mapped to its FIFO before the station is added.
+ */
+NDIS_STATUS
+IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
+{
+    UCHAR Cmd[IWL_ADD_STA_CMD_SIZE] = {0};
+    ULONG Status = 0;
+    ULONG StatusLength = 0;
+    BOOLEAN HasStaType = IWL_FW_HAS_BIT(Fw->Api, IWL_UCODE_TLV_API_STA_TYPE);
+    ULONG Size = HasStaType ? IWL_ADD_STA_CMD_SIZE : IWL_ADD_STA_CMD_V7_SIZE;
+    ULONG QueueMask = 1 << IWL_AUX_QUEUE;
+    ULONG TidDisable = 0xFFFF;
+    NDIS_STATUS NdisStatus;
+
+    NdisStatus = IwlTxEnableAuxQueue(Dev);
+    if (NdisStatus != NDIS_STATUS_SUCCESS)
+        return NdisStatus;
+
+    Cmd[IWL_ADD_STA_STA_ID] = IWL_AUX_STA_ID;
+    Cmd[IWL_ADD_STA_TID_DISABLE] = (UCHAR)TidDisable;
+    Cmd[IWL_ADD_STA_TID_DISABLE + 1] = (UCHAR)(TidDisable >> 8);
+    Cmd[IWL_ADD_STA_TFD_MSK] = (UCHAR)QueueMask;
+    Cmd[IWL_ADD_STA_TFD_MSK + 1] = (UCHAR)(QueueMask >> 8);
+    Cmd[IWL_ADD_STA_TFD_MSK + 2] = (UCHAR)(QueueMask >> 16);
+    Cmd[IWL_ADD_STA_TFD_MSK + 3] = (UCHAR)(QueueMask >> 24);
+    if (HasStaType)
+        Cmd[IWL_ADD_STA_STATION_TYPE] = IWL_STA_AUX_ACTIVITY;
+
+    NdisStatus = IwlSendCommand(Dev, IWL_ADD_STA_CMD, Cmd, Size, NULL, 0, &Status, sizeof(Status), &StatusLength);
+    if (NdisStatus != NDIS_STATUS_SUCCESS)
+        return NdisStatus;
+
+    if (StatusLength < sizeof(Status) || (Status & IWL_ADD_STA_STATUS_MASK) != IWL_ADD_STA_SUCCESS)
+    {
+        DPRINT1("IWL7000: ADD_STA for the aux station failed, status 0x%08lx\n", Status);
+        return NDIS_STATUS_FAILURE;
+    }
+    return NDIS_STATUS_SUCCESS;
+}

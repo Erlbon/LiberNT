@@ -44,6 +44,8 @@ IwlTxInit(IWL_DEVICE *Dev)
 
     IwlWrite32(Dev, IWL_FH_KW_MEM_ADDR_REG, (ULONG)((Tx->Pa.QuadPart + IWL_TX_KW_OFFSET) >> 4));
     IwlWrite32(Dev, IWL_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * IWL_CMD_QUEUE, (ULONG)(TfdPa.QuadPart >> 8));
+    IwlWrite32(Dev, IWL_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * IWL_AUX_QUEUE,
+               (ULONG)((Tx->Pa.QuadPart + IWL_TX_AUX_TFD_OFFSET) >> 8));
     IwlReleaseNicAccess(Dev);
 
     /* The Linux driver also sets ENABLE_31_QUEUES because the 7000 family has 31 queues */
@@ -102,6 +104,35 @@ IwlTxStart(IWL_DEVICE *Dev)
 
     /* Enable L1-Active (family below 8000) */
     IwlClearBitsPrph(Dev, IWL_APMG_PCIDEV_STT_REG, IWL_APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
+    return NDIS_STATUS_SUCCESS;
+}
+
+/*
+ * iwl_mvm_enable_aux_snif_queue: iwl_trans_pcie_txq_enable with a config, for a queue that is not
+ * the command queue, not aggregating, starting at ring index 0. No frames are sent on it yet.
+ */
+NDIS_STATUS
+IwlTxEnableAuxQueue(IWL_DEVICE *Dev)
+{
+    IwlWritePrph(Dev, IWL_SCD_QUEUE_STATUS_BITS(IWL_AUX_QUEUE),
+                 (0 << IWL_SCD_QUEUE_STTS_REG_POS_ACTIVE) | (1 << IWL_SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN));
+    IwlSetBitsPrph(Dev, IWL_SCD_QUEUECHAIN_SEL, 1 << IWL_AUX_QUEUE);
+    IwlClearBitsPrph(Dev, IWL_SCD_AGGR_SEL, 1 << IWL_AUX_QUEUE);
+
+    if (!IwlGrabNicAccess(Dev))
+        return NDIS_STATUS_FAILURE;
+    IwlWrite32(Dev, IWL_HBUS_TARG_WRPTR, IWL_AUX_QUEUE << 8);
+    IwlReleaseNicAccess(Dev);
+
+    IwlWritePrph(Dev, IWL_SCD_QUEUE_RDPTR(IWL_AUX_QUEUE), 0);
+    IwlWriteMem32(Dev, Dev->Tx.ScdBase + IWL_SCD_CONTEXT_QUEUE_OFFSET(IWL_AUX_QUEUE), 0);
+    IwlWriteMem32(Dev, Dev->Tx.ScdBase + IWL_SCD_CONTEXT_QUEUE_OFFSET(IWL_AUX_QUEUE) + sizeof(ULONG),
+                  IWL_SCD_WIN_AND_FRAME_LIMIT);
+    IwlWritePrph(Dev, IWL_SCD_QUEUE_STATUS_BITS(IWL_AUX_QUEUE),
+                 (1 << IWL_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
+                 (IWL_AUX_FIFO << IWL_SCD_QUEUE_STTS_REG_POS_TXF) |
+                 (1 << IWL_SCD_QUEUE_STTS_REG_POS_WSL) |
+                 IWL_SCD_QUEUE_STTS_REG_MSK);
     return NDIS_STATUS_SUCCESS;
 }
 
