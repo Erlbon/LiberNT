@@ -10,6 +10,7 @@
  */
 
 #include <win32k.h>
+#include <ndk/inbvfuncs.h>
 DBG_DEFAULT_CHANNEL(UserWinsta);
 
 /* GLOBALS *******************************************************************/
@@ -554,6 +555,10 @@ co_IntInitializeDesktopGraphics(VOID)
 
     /* Setup Menu */
     MenuInit();
+
+    /* A display driver has taken the screen: the desktop goes on with the boot screen, not with an empty background */
+    if (!InbvCheckDisplayOwnership())
+        SpiSetBootScreenWallpaper();
 
     /* Show the desktop */
     pdesk = IntGetActiveDesktop();

@@ -163,13 +163,13 @@ target_include_directories(bootntfs PRIVATE
     ${REACTOS_SOURCE_DIR}/sdk/lib/fslib/ntfslib_new/src/format)
 add_dependencies(bootntfs bugcodes xdk psdk)
 
-foreach(_asset font mono icons logo)
+foreach(_asset font mono icons logo digits)
     if(_asset STREQUAL "font")
         set(_asset_source ${REACTOS_SOURCE_DIR}/media/fonts/selawk.ttf)
     elseif(_asset STREQUAL "mono")
         set(_asset_source ${REACTOS_SOURCE_DIR}/media/fonts/lucon.ttf)
-    elseif(_asset STREQUAL "icons")
-        set(_asset_source ${CMAKE_CURRENT_SOURCE_DIR}/gui/assets/icons.alpha)
+    elseif(_asset STREQUAL "icons" OR _asset STREQUAL "digits")
+        set(_asset_source ${CMAKE_CURRENT_SOURCE_DIR}/gui/assets/${_asset}.alpha)
     else()
         set(_asset_source ${CMAKE_CURRENT_SOURCE_DIR}/gui/assets/logo.rgba)
     endif()
@@ -179,7 +179,9 @@ foreach(_asset font mono icons logo)
                 ${CMAKE_CURRENT_BINARY_DIR}/bootui_${_asset}.c
                 ${CMAKE_CURRENT_BINARY_DIR}/bootui_${_asset}.h BIN bootui_${_asset}
         DEPENDS native-bin2c ${_asset_source})
-    list(APPEND BOOTGUI_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/bootui_${_asset}.c)
+    if(NOT _asset STREQUAL "digits")
+        list(APPEND BOOTGUI_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/bootui_${_asset}.c)
+    endif()
 endforeach()
 
 if(ARCH STREQUAL "arm64")
@@ -344,7 +346,9 @@ if(NOT ARCH STREQUAL "ppc")
     endif()
 endif()
 
+set_property(SOURCE winload/ramdisk.c APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR})
 list(APPEND WINLOAD_COMMON_SOURCE
+    ${CMAKE_CURRENT_BINARY_DIR}/bootui_digits.c
     ${REACTOS_SOURCE_DIR}/ntos/config/cmboot.c
     lib/mm.c
     lib/pe.c

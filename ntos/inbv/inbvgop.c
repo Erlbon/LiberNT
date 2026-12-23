@@ -19,7 +19,7 @@
 #define INBV_LOGO_DEFAULT_INCREMENT 100000UL
 #define INBV_LOGO_POOL_TAG          'oLbI'
 #define INBV_LOGO_PROGRESS_CEILING  9500
-#define INBV_LOGO_PROGRESS_SHARE    5
+#define INBV_LOGO_PROGRESS_SHARE    20
 #define INBV_LOGO_PROGRESS_RATE     16000
 #define INBV_LOGO_LOOP_CYCLE_MS     2500
 #define INBV_LOGO_GLOW_SWING        120
@@ -204,6 +204,7 @@ InbvGopLogoThread(PVOID Context)
     ULONGLONG Now, Last, Next, LoopStart = 0;
     ULONG Shown = (ULONG)ReadNoFence(&g_LogoTarget), Glow = Shown * 255 / BOOTDOOR_LIGHT_MAX, NewGlow, Target;
     LONG LitRow;
+    BOOLEAN Stopping = FALSE;
 
     UNREFERENCED_PARAMETER(Context);
     Last = Next = KeQueryInterruptTime();
@@ -230,6 +231,10 @@ InbvGopLogoThread(PVOID Context)
                 LoopStart = Now;
             }
         }
+        else if (Stopping)
+        {
+            break;
+        }
         else
         {
             /* The light on the floor breathes until a display driver takes the screen */
@@ -255,11 +260,12 @@ InbvGopLogoThread(PVOID Context)
                                   FALSE,
                                   &Delay) != STATUS_TIMEOUT)
         {
-            break;
+            /* The light still rises to the top, in about 0.1 s; drawing the full door at once shows as a jump */
+            Stopping = TRUE;
+            KeClearEvent(&g_LogoStop);
+            InbvGopLogoComplete();
         }
     }
-
-    InbvGopLogoDraw(0, S->Door.Height, BOOTDOOR_LIGHT_MAX, 255);
 
     InbvGopLogoResetState();
     KeSetEvent(&g_LogoDone, IO_NO_INCREMENT, FALSE);

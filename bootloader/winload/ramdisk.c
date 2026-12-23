@@ -11,6 +11,7 @@
 #include <ntfsbl.h>
 #include <bmui.h>
 #include <libernt/bootdoor.h>
+#include "bootui_digits.h"
 
 #define RD_SECTOR_SIZE        512
 #define RD_MAX_SIZE           0xFFFFF000ULL
@@ -27,6 +28,14 @@
 #define RD_NAME_CHARS         256
 /* Creating a file takes about as long as reading this much */
 #define RD_WIM_ENTRY_WORK     (128 * 1024)
+
+/* bootui_digits: 0 to 9 and the percent sign side by side */
+#define RD_DIGIT_HEIGHT       96
+#define RD_DIGIT_WIDTH        52
+#define RD_PERCENT_WIDTH      80
+#define RD_DIGITS_STRIDE      (10 * RD_DIGIT_WIDTH + RD_PERCENT_WIDTH)
+#define RD_NUMBER_WIDTH       (3 * RD_DIGIT_WIDTH + RD_PERCENT_WIDTH)
+#define RD_NUMBER_COLOR       0xA5ACBA
 
 #define ISO_BLOCK_SIZE        2048
 #define ISO_DESCRIPTOR_BLOCK  16
@@ -100,6 +109,64 @@ RdOpenDoor(VOID)
 }
 
 static
+ULONG
+RdNumberCoverage(
+    _In_ ULONG Percent,
+    _In_ ULONG Column,
+    _In_ ULONG Row)
+{
+    ULONG Digits = Percent >= 100 ? 3 : Percent >= 10 ? 2 : 1;
+    ULONG Left = (3 - Digits) * RD_DIGIT_WIDTH / 2;
+    ULONG Cell, Glyph;
+
+    if (Column < Left || Column >= Left + Digits * RD_DIGIT_WIDTH + RD_PERCENT_WIDTH)
+        return 0;
+
+    Column -= Left;
+    Cell = min(Column / RD_DIGIT_WIDTH, Digits);
+    Glyph = 10;
+    if (Cell < Digits)
+        Glyph = (Cell == Digits - 1 ? Percent : Cell == Digits - 2 ? Percent / 10 : Percent / 100) % 10;
+    return bootui_digits[Row * RD_DIGITS_STRIDE + Glyph * RD_DIGIT_WIDTH + Column - Cell * RD_DIGIT_WIDTH];
+}
+
+/* Below the text of the start screen. More than 100 clears the number. */
+static
+VOID
+RdDrawNumber(
+    _In_ ULONG Percent)
+{
+    ULONG Height = max(14, RdScreenHeight * BOOTDOOR_TEXT_SIZE / BOOTDOOR_SCREEN);
+    ULONG Width = RD_NUMBER_WIDTH * Height / RD_DIGIT_HEIGHT;
+    ULONG Left = (RdScreenWidth - Width) / 2;
+    ULONG Top = min(RdScreenHeight * BOOTDOOR_BOTTOM / BOOTDOOR_SCREEN + Height / 8, RdScreenHeight - Height);
+    ULONG X, Y, Column, Row, EndColumn, EndRow, Sum, Count;
+
+    for (Y = 0; Y < Height; Y++)
+    {
+        for (X = 0; X < Width; X++)
+        {
+            Sum = 0;
+            Count = 1;
+            if (Percent <= 100)
+            {
+                EndRow = max((Y + 1) * RD_DIGIT_HEIGHT / Height, Y * RD_DIGIT_HEIGHT / Height + 1);
+                EndColumn = max((X + 1) * RD_DIGIT_HEIGHT / Height, X * RD_DIGIT_HEIGHT / Height + 1);
+                Count = 0;
+                for (Row = Y * RD_DIGIT_HEIGHT / Height; Row < EndRow; Row++)
+                {
+                    for (Column = X * RD_DIGIT_HEIGHT / Height; Column < EndColumn; Column++, Count++)
+                        Sum += RdNumberCoverage(Percent, Column, Row);
+                }
+            }
+            RdScreen[(SIZE_T)(Top + Y) * RdScreenWidth + Left + X] =
+                BootDoorBlend(BOOTDOOR_BACKGROUND, RD_NUMBER_COLOR, Sum / Count);
+        }
+    }
+    VidFbPresent(RdScreen, Left, Top, Width, Height);
+}
+
+static
 VOID
 RdLightDoor(
     _In_ ULONG Light)
@@ -133,9 +200,14 @@ RdAdvance(
         OslTrace("RAM disk: %lu%% of %I64u MB", Percent, RdTotalBytes >> 20);
     RdPercent = Percent;
     if (RdScreen)
+    {
         RdLightDoor(Percent * (BOOTDOOR_LOADED / 100));
+        RdDrawNumber(Percent);
+    }
     else
+    {
         FwPrint(L"\rLoading files... %lu%%", Percent);
+    }
 }
 
 static
@@ -939,7 +1011,6 @@ OslBuildRamdisk(
     RtlZeroMemory(&File, sizeof(File));
     Parent.Ramdisk = FALSE;
     RdTotalBytes = MAXULONGLONG;
-    RdOpenDoor();
 
     for (Leaf = Path, i = 0; Path[i] != UNICODE_NULL; i++)
     {
@@ -987,6 +1058,10 @@ OslBuildRamdisk(
         return FALSE;
     }
 
+    RdOpenDoor();
+    if (RdScreen)
+        RdDrawNumber(0);
+
     if (Path[0] == UNICODE_NULL)
     {
         Payload = 0;
@@ -1022,9 +1097,14 @@ OslBuildRamdisk(
     }
 
     if (RdScreen)
+    {
+        RdDrawNumber(MAXULONG);
         FwFreePages(RdScreen, (SIZE_T)RdScreenWidth * RdScreenHeight * sizeof(ULONG));
+    }
     else
+    {
         FwPrint(L"\r                      \r");
+    }
     OslTrace("RAM disk: %s, %I64u MB", Success ? "built" : "failed", RdSize >> 20);
 
     if (File.Memory)
