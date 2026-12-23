@@ -478,8 +478,11 @@ ScrollChildren:
 
          if (!prcScroll || RECTL_bIntersectRect(&rcDummy, &rcChild, prcScroll))
          {
-            RECTL_vOffsetRect(&Child->rcWindow, ChildDx, ChildDy);
-            RECTL_vOffsetRect(&Child->rcClient, ChildDx, ChildDy);
+            /* What the child has yet to paint moves with it, or fast scrolling leaves stale pixels behind */
+            if (Child->hrgnUpdate > HRGN_WINDOW)
+               NtGdiOffsetRgn(Child->hrgnUpdate, ChildDx, ChildDy);
+            WinPosInternalMoveWindow(Child, ChildDx, ChildDy);
+            DceResetActiveDCEs(Child);
             UserRefObjectCo(Child, &WndRef);
 
             lParam = MAKELONG(Child->rcClient.left - ClientOrigin.x,

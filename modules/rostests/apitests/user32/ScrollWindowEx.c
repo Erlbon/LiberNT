@@ -11,10 +11,10 @@
 void
 Test_ScrollWindowEx()
 {
-    HWND hWnd, hChild1, hChild2;
+    HWND hWnd, hChild1, hChild2, hGrandChild;
     HRGN hrgn;
     int Result;
-    RECT rc, rcChild1, rcChild2;
+    RECT rc, rcChild1, rcChild2, rcUpdate;
     INT x1, y1, x2, y2, dx, dy;
     DWORD style;
 
@@ -104,6 +104,23 @@ Test_ScrollWindowEx()
     ok_long(rcChild2.left - rc.left, x2 + dx);
     ok_long(rcChild1.top - rc.top, y1 + dy);
     ok_long(rcChild2.top - rc.top, y2 + dy);
+
+    /* a window inside a child moves too, and so does what both have yet to paint */
+    hGrandChild = CreateWindowW(L"STATIC", L"GrandChild", style, 0, 0, 10, 10, hChild1, NULL, 0, 0);
+    ok(hGrandChild != NULL, "hGrandChild was NULL.\n");
+    UpdateWindow(hGrandChild);
+    InvalidateRect(hChild1, NULL, FALSE);
+    InvalidateRect(hGrandChild, NULL, FALSE);
+    GetWindowRect(hGrandChild, &rcChild1);
+    ScrollWindowEx(hWnd, 0, 8, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN);
+    GetWindowRect(hGrandChild, &rcChild2);
+    ok_long(rcChild2.top - rcChild1.top, 8);
+    GetUpdateRect(hChild1, &rcUpdate, FALSE);
+    ok_long(rcUpdate.top, 0);
+    ok_long(rcUpdate.bottom, 10);
+    GetUpdateRect(hGrandChild, &rcUpdate, FALSE);
+    ok_long(rcUpdate.top, 0);
+    ok_long(rcUpdate.bottom, 10);
 
     DestroyWindow(hChild1);
     DestroyWindow(hChild2);
