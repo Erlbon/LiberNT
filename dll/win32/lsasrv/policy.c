@@ -153,6 +153,26 @@ done:
 }
 
 
+/* A machine with no stored domain name must still answer with a valid, empty name:
+ * clients such as the msys runtime copy Name.Buffer without a NULL check. */
+static
+NTSTATUS
+LsapEnsureNameBuffer(PRPC_UNICODE_STRING Name)
+{
+    if (Name->Buffer != NULL)
+        return STATUS_SUCCESS;
+
+    Name->Buffer = MIDL_user_allocate(sizeof(WCHAR));
+    if (Name->Buffer == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Name->Buffer[0] = UNICODE_NULL;
+    Name->Length = 0;
+    Name->MaximumLength = sizeof(WCHAR);
+    return STATUS_SUCCESS;
+}
+
+
 NTSTATUS
 LsarQueryPrimaryDomain(PLSA_DB_OBJECT PolicyObject,
                        PLSAPR_POLICY_INFORMATION *PolicyInformation)
@@ -241,6 +261,10 @@ LsarQueryPrimaryDomain(PLSA_DB_OBJECT PolicyObject,
                                         p->Sid,
                                         &AttributeSize);
     }
+
+    Status = LsapEnsureNameBuffer(&p->Name);
+    if (!NT_SUCCESS(Status))
+        goto Done;
 
     *PolicyInformation = (PLSAPR_POLICY_INFORMATION)p;
 
@@ -725,6 +749,10 @@ LsarQueryDnsDomain(PLSA_DB_OBJECT PolicyObject,
                                     L"PolDnDmG",
                                     &(p->DomainGuid),
                                     &AttributeSize);
+    if (!NT_SUCCESS(Status))
+        goto done;
+
+    Status = LsapEnsureNameBuffer(&p->Name);
     if (!NT_SUCCESS(Status))
         goto done;
 

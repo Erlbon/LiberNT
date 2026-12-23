@@ -3,6 +3,7 @@
 #include <apitest.h>
 
 extern void func_LdrSystemDllRelocation(void);
+extern void func_LdrTlsVector(void);
 extern void func_InformationClassWin11(void);
 extern void func_CurrentDirectoryBlock(void);
 extern void func_RtlCreateUserProcessCurrentDirectory(void);
@@ -92,6 +93,7 @@ extern void func_NtAccessCheckByTypeResultList(void);
 extern void func_NtAdjustGroupsToken(void);
 extern void func_NtAdjustPrivilegesToken(void);
 extern void func_NtAllocateVirtualMemory(void);
+extern void func_NtAllocateVirtualMemoryProtect(void);
 extern void func_NtAllocateVirtualMemoryReset(void);
 extern void func_NtApphelpCacheControl(void);
 extern void func_NtCompareTokens(void);
@@ -204,6 +206,7 @@ extern void func_NtReadFile(void);
 extern void func_NtReadFileAsync(void);
 extern void func_NtReadFileLockWait(void);
 extern void func_NtSaveKey(void);
+extern void func_NtSerializeBoot(void);
 extern void func_NtSetDefaultLocale(void);
 extern void func_NtSetInformationFile(void);
 extern void func_NtSetInformationFile_Rename(void);
@@ -342,6 +345,8 @@ extern void func_NtWaitForObjects(void);
 extern void func_SatisfiedWait(void);
 extern void func_SharedUserData(void);
 extern void func_StackOverflow(void);
+extern void func_SystemProcessAccess(void);
+extern void func_SystemProcessCounters(void);
 extern void func_SystemProcessProtection(void);
 extern void func_ThreadStackRelease(void);
 extern void func_ScanfSecure(void);
@@ -378,6 +383,7 @@ extern void func_RtlUserHeapBoundary(void);
 const struct test winetest_testlist[] =
 {
     { "LdrSystemDllRelocation", func_LdrSystemDllRelocation },
+    { "LdrTlsVector", func_LdrTlsVector },
     { "InformationClassWin11", func_InformationClassWin11 },
     { "CurrentDirectoryBlock", func_CurrentDirectoryBlock },
     { "RtlCreateUserProcessCurrentDirectory", func_RtlCreateUserProcessCurrentDirectory },
@@ -466,6 +472,7 @@ const struct test winetest_testlist[] =
     { "NtAdjustGroupsToken",            func_NtAdjustGroupsToken },
     { "NtAdjustPrivilegesToken",        func_NtAdjustPrivilegesToken },
     { "NtAllocateVirtualMemory",        func_NtAllocateVirtualMemory },
+    { "NtAllocateVirtualMemoryProtect", func_NtAllocateVirtualMemoryProtect },
     { "NtAllocateVirtualMemoryReset",   func_NtAllocateVirtualMemoryReset },
     { "NtApphelpCacheControl",          func_NtApphelpCacheControl },
     { "NtCompareTokens",                func_NtCompareTokens },
@@ -577,6 +584,7 @@ const struct test winetest_testlist[] =
     { "NtReadFileAsync",                func_NtReadFileAsync },
     { "NtReadFileLockWait",             func_NtReadFileLockWait },
     { "NtSaveKey",                      func_NtSaveKey},
+    { "NtSerializeBoot",                func_NtSerializeBoot },
     { "NtSetDefaultLocale",             func_NtSetDefaultLocale },
     { "NtSetInformationFile",           func_NtSetInformationFile },
     { "NtSetInformationFile_Rename",    func_NtSetInformationFile_Rename },
@@ -714,6 +722,8 @@ const struct test winetest_testlist[] =
     { "SatisfiedWait",                  func_SatisfiedWait },
     { "SharedUserData",                 func_SharedUserData },
     { "StackOverflow",                  func_StackOverflow },
+    { "SystemProcessAccess",            func_SystemProcessAccess },
+    { "SystemProcessCounters",          func_SystemProcessCounters },
     { "SystemProcessProtection",        func_SystemProcessProtection },
     { "ScanfSecure",                    func_ScanfSecure },
     { "StackProbe",                     func_StackProbe },

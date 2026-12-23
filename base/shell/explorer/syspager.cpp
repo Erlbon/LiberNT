@@ -2562,33 +2562,23 @@ LRESULT CSysPagerWnd::OnCopyData(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& 
     }
     else if (cpData->dwData == TABDMC_NOTIFY_GETRECT)
     {
-        PTRAYNOTIFYICONGETRECTDATA Request;
-        PTRAYNOTIFYICONGETRECTRESULT Result;
-        HANDLE Mapping;
+        PTRAYNOTIFYICONGETRECTDATA Request = (PTRAYNOTIFYICONGETRECTDATA)cpData->lpData;
+        NOTIFYICONIDENTIFIER Identifier = { sizeof(Identifier) };
+        RECT Rect;
 
-        if (cpData->cbData != sizeof(*Request))
+        if (cpData->cbData < sizeof(*Request) || Request->dwSignature != NI_NOTIFY_SIG)
             return FALSE;
 
-        Request = (PTRAYNOTIFYICONGETRECTDATA)cpData->lpData;
-        if (Request->dwSignature != NI_GETRECT_SIG || !Request->MappingName[0])
+        Identifier.hWnd = (HWND)LongToHandle(Request->hWnd);
+        Identifier.uID = Request->uID;
+        Identifier.guidItem = Request->guidItem;
+        if (FAILED(Toolbar.GetIconRect(&Identifier, &Rect)))
             return FALSE;
 
-        Mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, Request->MappingName);
-        if (!Mapping)
-            return FALSE;
-
-        Result = (PTRAYNOTIFYICONGETRECTRESULT)MapViewOfFile(Mapping, FILE_MAP_WRITE, 0, 0, sizeof(*Result));
-        if (!Result)
-        {
-            CloseHandle(Mapping);
-            return FALSE;
-        }
-
-        SetRectEmpty(&Result->IconRect);
-        Result->Result = Toolbar.GetIconRect(&Request->Identifier, &Result->IconRect);
-        UnmapViewOfFile(Result);
-        CloseHandle(Mapping);
-        return TRUE;
+        if (Request->dwMessage == NI_GETRECT_POSITION)
+            return MAKELPARAM(Rect.left, Rect.top);
+        if (Request->dwMessage == NI_GETRECT_SIZE)
+            return MAKELPARAM(Rect.right - Rect.left, Rect.bottom - Rect.top);
     }
 
     return FALSE;

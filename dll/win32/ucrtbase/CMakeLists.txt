@@ -62,6 +62,12 @@ set_source_files_properties(${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/remainderf.c
 set_source_files_properties(complex.c PROPERTIES COMPILE_OPTIONS "-fno-builtin")
 
 if(ARCH STREQUAL "i386")
+    target_sources(ucrtbase PRIVATE i386/scalb.c)
+else()
+    target_sources(ucrtbase PRIVATE scalb.c)
+endif()
+
+if(ARCH STREQUAL "i386")
     set(fp_strict_options "-ffp-contract=off;-msse2;-mfpmath=sse")
 else()
     set(fp_strict_options "-ffp-contract=off")
@@ -78,8 +84,13 @@ else()
 endif()
 set_source_files_properties(${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/expm1f.c
     PROPERTIES COMPILE_DEFINITIONS "EXPM1F_NARROW_ONLY_LIMIT=${expm1f_narrow_only_limit}")
+if(NOT ARCH STREQUAL "i386")
+    set_source_files_properties(${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/expm1.c
+        PROPERTIES COMPILE_DEFINITIONS "EXPM1_EXP_REPORT_LIMIT=-7.44034606813273060652e+02") # log(1.5 * 2^-1074)
+endif()
 if(ARCH STREQUAL "amd64")
     target_sources(ucrtbase PRIVATE
+        amd64/dllmain.c
         amd64/fabs.c
         amd64/fmod.c
         ${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/amd64/nearbyint.c
@@ -116,7 +127,12 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(ucrtbase PRIVATE -Wno-builtin-declaration-mismatch -Wno-packed-not-aligned)
 endif()
 
-set_entrypoint(ucrtbase __acrt_DllMain 12)
+if(ARCH STREQUAL "amd64")
+    set_entrypoint(ucrtbase UcrtbaseDllMain 12)
+    target_link_libraries(ucrtbase msvcrt_handler4_ucrt)
+else()
+    set_entrypoint(ucrtbase __acrt_DllMain 12)
+endif()
 
 target_link_libraries(ucrtbase
     ucrt
