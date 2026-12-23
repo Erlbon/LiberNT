@@ -314,6 +314,14 @@ config ENABLE_RTW8852BS
       Build the rtw8852bs Native 802.11 miniport for the Realtek RTL8852BS
       SDIO Wi-Fi chip, with its firmware.
 
+config ENABLE_IF_RE
+    prompt "Realtek PCIe Ethernet driver (RTL8168/8125/8126)"
+    type bool
+    default n
+    help
+      Build the if_re NetAdapterCx driver for Realtek PCIe Ethernet chips
+      (RTL8169, RTL8168, RTL8101E, RTL8125, RTL8126, Killer E3000). amd64 only.
+
 config RDPSERVER_CONFIG_DIR
     prompt "RDP console server private configuration directory"
     type string
