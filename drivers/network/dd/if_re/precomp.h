@@ -1,0 +1,27 @@
+#pragma once
+
+#include <ntddk.h>
+#include <wdf.h>
+#include <ntintsafe.h>
+#include <netadaptercx.h>
+#include <netadapter.h>
+#include <netiodef.h>
+
+#include <net/checksum.h>
+#include <net/logicaladdress.h>
+#include <net/gso.h>
+#include <net/virtualaddress.h>
+#include <net/ieee8021q.h>
+#include <net/packethash.h>
+
+#include <intrin.h>
+
+#include "forward.h"
+
+#ifndef ETHERNET_LENGTH_OF_ADDRESS
+#define ETHERNET_LENGTH_OF_ADDRESS 6
+#endif
+
+// Error log definitions
+#define ERRLOG_OUT_OF_SG_RESOURCES      0x00000409L
+#define ERRLOG_NO_MEMORY_RESOURCE       0x00000605L

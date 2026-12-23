@@ -110,6 +110,13 @@ Used Version: rogue_36.29.52.182_v1.fw (linux-firmware 8a58f81)
 License: Imagination Technologies binary redistribution license (drivers/directx/powervr/fw/LICENSE.powervr)
 URL: https://gitlab.freedesktop.org/imagination/linux-firmware
 
+Title: Realtek PCIe Ethernet driver for Windows (if_re-win)
+Path: drivers/network/dd/if_re
+Used Version: bsd branch (pushed 2024-11-23)
+License: Apache-2.0 (https://spdx.org/licenses/Apache-2.0.html) for the Windows glue (LICENSE.txt); if_re.c keeps its 4-clause BSD notice (Bill Paul) and Realtek's notices
+URL: https://github.com/coolstar/if_re-win
+Modifications: C++20 and -Wno-error for clang, ETHERNET_LENGTH_OF_ADDRESS defined, local variables declared before the first goto in device.cpp, driver.cpp, rxqueue.cpp and txqueue.cpp, INF limited to amd64 and KMDF 1.33
+
 Title: Ralink RT2870 firmware
 Path: drivers/network/dd/rt2800usb/fw
 Used Version: rt2870.bin (linux-firmware 20260319)
