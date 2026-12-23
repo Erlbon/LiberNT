@@ -1,0 +1,13 @@
+Firmware for the Intel Wireless 7265 (revision D) wireless chip. Installed to
+\SystemRoot\system32\drivers\intel\ and loaded by the iwl7000 driver during
+chip bring-up.
+
+File: iwlwifi-7265D-29.ucode
+  Intel Wireless 7265D TLV firmware, API 29, version 29.9ef079ed.0 per the
+  linux-firmware WHENCE; distributed by linux-firmware as
+  intel/iwlwifi/iwlwifi-7265D-29.ucode (gitlab.com/kernel-firmware/linux-firmware,
+  main branch fetched 22 Dec 2026, 1036312 bytes, SHA-256
+  c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e).
+  Copyright (c) 2006-2021, Intel Corporation. Redistributable in binary form,
+  without modification, under the terms in LICENCE.iwlwifi_firmware.txt
+  (this directory).
