@@ -198,6 +198,31 @@ START_TEST(LdrLoadDll)
     EndSeh(STATUS_SUCCESS);
     ok_ntstatus(Status, STATUS_SUCCESS);
     ok(BaseAddress != NULL, "BaseAddress was NULL\n");
+
+    /* Since Windows 8 an odd search path holds LOAD_LIBRARY_SEARCH_* flags instead of pointing to a string */
+    if (NtCurrentPeb()->OSMajorVersion >= 10)
+    {
+        static const struct { ULONG Flags; NTSTATUS Status; } FlagTests[] =
+        {
+            { 0, STATUS_SUCCESS },
+            { LOAD_LIBRARY_SEARCH_SYSTEM32, STATUS_SUCCESS },
+            { LOAD_LIBRARY_SEARCH_APPLICATION_DIR, STATUS_DLL_NOT_FOUND },
+            { LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, STATUS_INVALID_PARAMETER },
+        };
+        ULONG i;
+
+        RtlInitUnicodeString(&DllName, L"cabinet.dll");
+        ok(GetModuleHandleW(DllName.Buffer) == NULL, "cabinet.dll is already loaded\n");
+        for (i = 0; i < _countof(FlagTests); i++)
+        {
+            winetest_push_context("Flags 0x%lx", FlagTests[i].Flags);
+            Status = LdrLoadDll((PWSTR)(ULONG_PTR)(FlagTests[i].Flags | 1), NULL, &DllName, &BaseAddress);
+            ok_ntstatus(Status, FlagTests[i].Status);
+            if (NT_SUCCESS(Status))
+                LdrUnloadDll(BaseAddress);
+            winetest_pop_context();
+        }
+    }
 }
 
 /* Resource 102 is the test DLL with an empty entry point. */

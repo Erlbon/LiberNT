@@ -462,10 +462,20 @@ LdrLoadDll(
     ULONG_PTR Cookie;
     PUNICODE_STRING OldTldDll;
     PTEB Teb = NtCurrentTeb();
+    PWSTR FlagsPath = NULL, Unknown;
 
     /* Initialize the strings */
     RtlInitEmptyUnicodeString(&StaticString, StringBuffer, sizeof(StringBuffer));
     RtlInitEmptyUnicodeString(&DynamicString, NULL, 0);
+
+    /* Since Windows 8 an odd search path is no string: it holds LOAD_LIBRARY_SEARCH_* flags */
+    if ((ULONG_PTR)SearchPath & 1)
+    {
+        Status = LdrGetDllPath(DllName->Buffer, (ULONG)(ULONG_PTR)SearchPath & ~1, &FlagsPath, &Unknown);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        SearchPath = FlagsPath;
+    }
 
     Status = LdrpApplyFileNameRedirection(DllName, &LdrApiDefaultExtension, &StaticString, &DynamicString, &DllName, &RedirectedDll, &ApiSetRedirected);
     if (!NT_SUCCESS(Status))
@@ -476,6 +486,7 @@ LdrLoadDll(
     {
         if (DynamicString.Buffer)
             RtlFreeUnicodeString(&DynamicString);
+        RtlReleasePath(FlagsPath);
         return STATUS_SUCCESS;
     }
 
@@ -557,6 +568,7 @@ LdrLoadDll(
         LdrUnlockLoaderLock(LDR_UNLOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS, Cookie);
         if (DynamicString.Buffer)
             RtlFreeUnicodeString(&DynamicString);
+        RtlReleasePath(FlagsPath);
     }
     _SEH2_END;
     return Status;
@@ -565,6 +577,7 @@ Cleanup:
     /* Do we have a redirect string? */
     if (DynamicString.Buffer)
         RtlFreeUnicodeString(&DynamicString);
+    RtlReleasePath(FlagsPath);
 
     /* Return */
     return Status;
