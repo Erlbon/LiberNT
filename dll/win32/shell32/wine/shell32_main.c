@@ -1969,6 +1969,11 @@ DWORD_PTR WINAPI SHGetFileInfoW(LPCWSTR path,DWORD dwFileAttributes,
                         }
                     }
                 }
+                else
+                {
+                    /* The type has no icon: the file can have its own, as a shortcut does */
+                    PidlToSicIndex(psfParent, pidlLast, !(flags & SHGFI_SMALLICON), 0, &psfi->iIcon);
+                }
             }
         }
         else if (psfParent)

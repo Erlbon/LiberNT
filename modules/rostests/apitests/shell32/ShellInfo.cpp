@@ -150,6 +150,37 @@ static void test_overlay_index(void)
     RemoveDirectoryW(dir);
 }
 
+static void test_shortcut_icon(void)
+{
+    WCHAR dir[MAX_PATH], link[MAX_PATH], shell[MAX_PATH];
+    CComPtr<IShellLinkW> psl;
+    CComPtr<IPersistFile> ppf;
+    SHFILEINFOW plain, attrs;
+
+    GetTempPathW(_countof(dir), dir);
+    StringCchPrintfW(link, _countof(link), L"%sicon%lu.lnk", dir, GetCurrentProcessId());
+    GetSystemDirectoryW(shell, _countof(shell));
+    StringCchCatW(shell, _countof(shell), L"\\shell32.dll");
+    ok_hex(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARG(IShellLinkW, &psl)), S_OK);
+    psl->SetPath(shell);
+    psl->SetIconLocation(shell, 13);
+    ok_hex(psl->QueryInterface(IID_PPV_ARG(IPersistFile, &ppf)), S_OK);
+    ok_hex(ppf->Save(link, TRUE), S_OK);
+
+    // A shortcut has its own icon, also when the caller gives the attributes
+    ok_bool_true(SHGFI(link, plain, SHGFI_SYSICONINDEX) != 0, "SHGetFileInfoW");
+    ok_bool_true(SHGFI(link, attrs, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, FILE_ATTRIBUTE_NORMAL) != 0,
+                 "SHGetFileInfoW with attributes");
+    ok(plain.iIcon != 0, "The shortcut has the default icon\n");
+    ok_int(attrs.iIcon, plain.iIcon);
+
+    // A shortcut that does not exist has the default icon
+    DeleteFileW(link);
+    ok_bool_true(SHGFI(link, attrs, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, FILE_ATTRIBUTE_NORMAL) != 0,
+                 "SHGetFileInfoW for a missing shortcut");
+    ok_int(attrs.iIcon, 0);
+}
+
 START_TEST(SHGetFileInfo)
 {
     CCoInit ComInit;
@@ -204,4 +235,5 @@ START_TEST(SHGetFileInfo)
     ILFree(pidl);
 
     test_overlay_index();
+    test_shortcut_icon();
 }
