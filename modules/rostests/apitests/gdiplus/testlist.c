@@ -6,6 +6,7 @@ extern void func_ClearTypeText(void);
 extern void func_EncoderParameters(void);
 extern void func_FontFamilyName(void);
 extern void func_SourceCopyLines(void);
+extern void func_StringWidth(void);
 
 const struct test winetest_testlist[] =
 {
@@ -14,5 +15,6 @@ const struct test winetest_testlist[] =
     { "EncoderParameters", func_EncoderParameters },
     { "FontFamilyName", func_FontFamilyName },
     { "SourceCopyLines", func_SourceCopyLines },
+    { "StringWidth", func_StringWidth },
     { 0, 0 }
 };

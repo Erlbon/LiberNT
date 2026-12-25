@@ -5,6 +5,7 @@ list(APPEND SOURCE
     EncoderParameters.c
     FontFamilyName.c
     SourceCopyLines.c
+    StringWidth.c
     testlist.c)
 
 add_executable(gdiplus_apitest ${SOURCE})

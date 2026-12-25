@@ -36,6 +36,9 @@
 #include "shlwapi.h"
 
 #include "mlang.h"
+#ifdef __LIBERNT__
+#include "usp10.h"
+#endif
 #include "gdiplus.h"
 #include "gdiplus_private.h"
 #include "wine/debug.h"
@@ -7335,6 +7338,69 @@ struct draw_string_args {
     REAL x, y, rel_width, rel_height, ascent;
 };
 
+#ifdef __LIBERNT__
+/* A word space is only a few pixels wide: words run together when it, or the letter before it, gets narrower */
+static BOOL is_inside_word(const WCHAR *text, INT length, INT i)
+{
+    return i + 1 < length && text[i] != ' ' && text[i + 1] != ' ';
+}
+
+/* Strings are measured with exact widths but drawn with whole pixel ones. Returns a position for each character
+ * that keeps the string within its measured width. What is too much comes off the letters inside the words, or
+ * off all characters when that would push the letters into each other. */
+static PointF *get_char_positions(struct gdip_format_string_info *info, const WCHAR *text, INT length,
+    GDIPCONST GpFont *font, const PointF *origin, REAL width, REAL rel_width)
+{
+    PointF *positions = NULL;
+    INT *extents, narrowed = 0, i;
+    REAL offset = 0.0f, scale = 1.0f, excess;
+    BOOL narrow_all;
+    HFONT hfont, old_font;
+    SIZE size;
+
+    /* Complex scripts are reordered and shaped when they are drawn, so positions by character do not fit them */
+    if (length < 2 || ScriptIsComplex(text, length, SIC_COMPLEX) == S_OK)
+        return NULL;
+
+    get_font_hfont(info->graphics, font, info->format, &hfont, NULL, NULL);
+    old_font = SelectObject(info->hdc, hfont);
+
+    extents = malloc(length * sizeof(*extents));
+    if (extents && GetTextExtentExPointW(info->hdc, text, length, 0, NULL, extents, &size) &&
+        (positions = malloc(length * sizeof(*positions))))
+    {
+        for (i = 0; i < length; i++)
+        {
+            /* The extent of a surrogate pair is stored with its second half */
+            if (IS_HIGH_SURROGATE(text[i]))
+                extents[i] = i ? extents[i - 1] : 0;
+            if (is_inside_word(text, length, i))
+                narrowed += extents[i] - (i ? extents[i - 1] : 0);
+        }
+        excess = size.cx - width;
+        narrow_all = excess > narrowed * 0.15f;
+        if (narrow_all)
+            narrowed = extents[length - 2];
+        if (excess > 0.0f && narrowed)
+            scale = 1.0f - excess / narrowed;
+
+        for (i = 0; i < length; i++)
+        {
+            INT advance = extents[i] - (i ? extents[i - 1] : 0);
+
+            positions[i].X = origin->X + offset / rel_width;
+            positions[i].Y = origin->Y;
+            offset += narrow_all || is_inside_word(text, length, i) ? advance * scale : advance;
+        }
+    }
+
+    SelectObject(info->hdc, old_font);
+    DeleteObject(hfont);
+    free(extents);
+    return positions;
+}
+#endif
+
 static GpStatus draw_string_callback(struct gdip_format_string_info *info)
 {
     struct draw_string_args *args = info->user_data;
@@ -7344,6 +7410,9 @@ static GpStatus draw_string_callback(struct gdip_format_string_info *info)
     DWORD to_draw_length;
     struct gdip_font_link_section *section;
     GpStatus stat = Ok;
+#ifdef __LIBERNT__
+    PointF *positions;
+#endif
 
     position.X = args->x + info->bounds->X / args->rel_width;
     position.Y = args->y + info->bounds->Y / args->rel_height + args->ascent;
@@ -7355,6 +7424,18 @@ static GpStatus draw_string_callback(struct gdip_format_string_info *info)
         to_draw_length = min(info->length - (i - info->index), section->end - i);
         TRACE("index %d, todraw %ld, used %s\n", i, to_draw_length, section->font == info->font_link_info.base_font ? "base font" : "map");
         font_link_get_text_extent_point(info, i, to_draw_length, 0.0f, NULL, &width);
+#ifdef __LIBERNT__
+        positions = get_char_positions(info, &info->string[i], to_draw_length, section->font,
+            &position, width, args->rel_width);
+        if (positions)
+        {
+            stat = draw_driver_string(info->graphics, &info->string[i], to_draw_length,
+                section->font, info->format, args->brush, positions,
+                DriverStringOptionsCmapLookup, NULL);
+            free(positions);
+        }
+        else
+#endif
         stat = draw_driver_string(info->graphics, &info->string[i], to_draw_length,
             section->font, info->format, args->brush, &position,
             DriverStringOptionsCmapLookup|DriverStringOptionsRealizedAdvance, NULL);
@@ -9131,7 +9212,11 @@ static GpStatus GDI32_GdipDrawDriverString(GpGraphics *graphics, GDIPCONST UINT1
     if (!(flags & DriverStringOptionsRealizedAdvance) && length > 1)
     {
         real_positions = malloc(sizeof(*real_positions) * length);
+#ifdef __LIBERNT__
+        eto_positions = malloc(sizeof(*eto_positions) * 2 * length);
+#else
         eto_positions = malloc(sizeof(*eto_positions) * 2 * (length - 1));
+#endif
         if (!real_positions || !eto_positions)
         {
             free(real_positions);
@@ -9188,6 +9273,21 @@ static GpStatus GDI32_GdipDrawDriverString(GpGraphics *graphics, GDIPCONST UINT1
     }
 
     SelectObject(hdc, hfont);
+
+#ifdef __LIBERNT__
+    if (eto_positions)
+    {
+        SIZE size = { 0 };
+
+        /* The advance of the last character sets where an underline ends */
+        if (eto_flags & ETO_GLYPH_INDEX)
+            GetTextExtentPointI(hdc, (WORD *)&text[length - 1], 1, &size);
+        else
+            GetTextExtentPoint32W(hdc, &text[length - 1], 1, &size);
+        eto_positions[(length - 1) * 2] = size.cx;
+        eto_positions[(length - 1) * 2 + 1] = 0;
+    }
+#endif
 
     SetTextAlign(hdc, TA_BASELINE|TA_LEFT);
 
