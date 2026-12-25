@@ -390,7 +390,7 @@ static const WCHAR *get_ip_type(const WCHAR *ip)
 static void check_ip_address_order( ULONG line, IWbemClassObject *obj )
 {
     CIMTYPE type = 0xdeadbeef;
-    VARIANT val;
+    VARIANT val, subnets;
     HRESULT hr;
 
     VariantInit( &val );
@@ -406,9 +406,15 @@ static void check_ip_address_order( ULONG line, IWbemClassObject *obj )
     {
         SAFEARRAY *sa;
         LONG bound = -1, j;
-        BSTR ip_str;
+        BSTR ip_str, subnet;
+        LONG subnet_bound = -1;
         sa = V_ARRAY( &val );
         SafeArrayGetUBound( sa, 1, &bound );
+        VariantInit( &subnets );
+        hr = IWbemClassObject_Get( obj, L"IPSubnet", 0, &subnets, NULL, NULL );
+        ok( hr == S_OK, "%lu: failed to get IPSubnet %#lx\n", line, hr );
+        if (V_VT( &subnets ) == (VT_BSTR | VT_ARRAY)) SafeArrayGetUBound( V_ARRAY( &subnets ), 1, &subnet_bound );
+        ok( subnet_bound == bound, "%lu: got %ld subnets for %ld addresses\n", line, subnet_bound + 1, bound + 1 );
         if (bound >= 0)
         {
             trace( "%s\n", wine_dbgstr_w(L"IPAddress:") );
@@ -417,9 +423,18 @@ static void check_ip_address_order( ULONG line, IWbemClassObject *obj )
                 SafeArrayGetElement( sa, &j, &ip_str );
                 trace( "[%02lu]: %s\n", j + 1, wine_dbgstr_w(ip_str) );
                 if (j == 0) ok( wcscmp(L"IPv4", get_ip_type(ip_str)) == 0, "%lu: unexpected ip address order %s\n", line, wine_dbgstr_w(ip_str) );
+                if (j <= subnet_bound)
+                {
+                    /* a mask for an IPv4 address, a prefix length for an IPv6 address */
+                    SafeArrayGetElement( V_ARRAY( &subnets ), &j, &subnet );
+                    ok( !wcschr(subnet, L'.') == !wcschr(ip_str, L'.'), "%lu: unexpected subnet %s for %s\n", line,
+                        wine_dbgstr_w(subnet), wine_dbgstr_w(ip_str) );
+                    SysFreeString( subnet );
+                }
                 SysFreeString( ip_str );
             }
         }
+        VariantClear( &subnets );
     }
 
     VariantClear( &val );

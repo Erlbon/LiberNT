@@ -5686,40 +5686,44 @@ static struct array *get_ipsubnet( IP_ADAPTER_UNICAST_ADDRESS_LH *list )
         free( ret );
         return NULL;
     }
+    /* same order as get_ipaddress() */
     for (address = list; address; address = address->Next)
     {
-        if (address->Address.lpSockaddr->sa_family == AF_INET)
-        {
-            WCHAR buf[INET_ADDRSTRLEN];
-            SOCKADDR_IN addr;
-            ULONG buflen = ARRAY_SIZE( buf );
+        WCHAR buf[INET_ADDRSTRLEN];
+        SOCKADDR_IN addr;
+        ULONG buflen = ARRAY_SIZE( buf );
 
-            memset( &addr, 0, sizeof(addr) );
-            addr.sin_family = AF_INET;
-            if (ConvertLengthToIpv4Mask( address->OnLinkPrefixLength, &addr.sin_addr.S_un.S_addr ) != NO_ERROR
-                    || WSAAddressToStringW( (SOCKADDR*)&addr, sizeof(addr), NULL, buf, &buflen))
-                ptr[i] = NULL;
-            else
-                ptr[i] = wcsdup( buf );
-        }
-        else
-        {
-            WCHAR buf[11];
-            swprintf( buf, ARRAY_SIZE( buf ), L"%u", address->OnLinkPrefixLength );
-            ptr[i] = wcsdup( buf );
-        }
-        if (!ptr[i++])
-        {
-            for (; i > 0; i--) free( ptr[i - 1] );
-            free( ptr );
-            free( ret );
-            return NULL;
-        }
+        if (address->Address.lpSockaddr->sa_family != AF_INET)
+            continue;
+        memset( &addr, 0, sizeof(addr) );
+        addr.sin_family = AF_INET;
+        if (ConvertLengthToIpv4Mask( address->OnLinkPrefixLength, &addr.sin_addr.S_un.S_addr ) != NO_ERROR
+                || WSAAddressToStringW( (SOCKADDR*)&addr, sizeof(addr), NULL, buf, &buflen )
+                || !(ptr[i++] = wcsdup( buf )))
+            goto error;
     }
+
+    for (address = list; address; address = address->Next)
+    {
+        WCHAR buf[11];
+
+        if (address->Address.lpSockaddr->sa_family != AF_INET6)
+            continue;
+        swprintf( buf, ARRAY_SIZE( buf ), L"%u", address->OnLinkPrefixLength );
+        if (!(ptr[i++] = wcsdup( buf )))
+            goto error;
+    }
+
     ret->elem_size = sizeof(*ptr);
     ret->count     = count;
     ret->ptr       = ptr;
     return ret;
+
+error:
+    for (; i > 0; i--) free( ptr[i - 1] );
+    free( ptr );
+    free( ret );
+    return NULL;
 }
 static WCHAR *get_settingid( UINT32 index )
 {
