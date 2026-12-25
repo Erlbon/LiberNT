@@ -36,6 +36,9 @@ BOOLEAN ExpUuidSequenceNumberNotSaved = FALSE;
 /* How many names one reading of the clock is allowed to cover */
 #define EXP_UUID_VALUES_PER_TICK 10000
 
+/* How much of the time that passed without a name can still be used, one second */
+#define EXP_UUID_UNUSED_TIME 10000000LL
+
 /* The version and variant a time-based UUID carries */
 #define EXP_UUID_VERSION_TIME  0x1000
 #define EXP_UUID_VARIANT_DCE   0x80
@@ -93,10 +96,23 @@ ExpUuidSeedNode(
     NodeId[5] = (UCHAR)(RtlRandomEx(&Seed) & 0xFF);
 }
 
+static
+VOID
+ExpUuidCacheSequenceNumber(VOID)
+{
+    ExpUuidCachedValues.ClockSeqHiAndReserved =
+        (UCHAR)(EXP_UUID_VARIANT_DCE |
+                ((ExpUuidSequenceNumber >> 8) & 0x3F));
+    ExpUuidCachedValues.ClockSeqLow =
+        (UCHAR)(ExpUuidSequenceNumber & 0xFF);
+}
+
 /*
- * Reads the clock and works out how many names that reading may still cover.
- * A reading that has not moved on since last time leaves nothing, and the caller
- * waits for the clock.
+ * Takes the next names from the time that has passed since the last ones, so that
+ * callers can follow each other faster than the clock moves. Once that time is
+ * used up, the caller waits for the clock. A clock that was set back comes past
+ * times that names were already made from, so those that follow get the next
+ * sequence number.
  */
 static
 NTSTATUS
@@ -106,15 +122,27 @@ ExpUuidRefreshTime(VOID)
 
     KeQuerySystemTime(&Time);
 
-    if (Time.QuadPart <= ExpUuidLastTimeAllocated.QuadPart)
+    if (Time.QuadPart < ExpUuidLastTimeAllocated.QuadPart)
+    {
+        ExpUuidSequenceNumber = (ExpUuidSequenceNumber + 1) & 0x3FFF;
+        ExpUuidCacheSequenceNumber();
+        ExpUuidLastTimeAllocated.QuadPart = 0;
+    }
+
+    if (ExpUuidLastTimeAllocated.QuadPart < Time.QuadPart - EXP_UUID_UNUSED_TIME)
+    {
+        ExpUuidLastTimeAllocated.QuadPart = Time.QuadPart - EXP_UUID_UNUSED_TIME;
+    }
+
+    if (Time.QuadPart - ExpUuidLastTimeAllocated.QuadPart < EXP_UUID_VALUES_PER_TICK)
     {
         return STATUS_RETRY;
     }
 
-    ExpUuidLastTimeAllocated.QuadPart = Time.QuadPart;
-
-    ExpUuidCachedValues.Time = (ULONGLONG)Time.QuadPart + EXP_UUID_EPOCH_BIAS;
+    ExpUuidCachedValues.Time = (ULONGLONG)ExpUuidLastTimeAllocated.QuadPart + EXP_UUID_EPOCH_BIAS;
     ExpUuidCachedValues.AllocatedCount = EXP_UUID_VALUES_PER_TICK;
+
+    ExpUuidLastTimeAllocated.QuadPart += EXP_UUID_VALUES_PER_TICK;
 
     return STATUS_SUCCESS;
 }
@@ -316,11 +344,7 @@ ExpUuidPrepareValues(VOID)
     {
         RtlCopyMemory(ExpUuidCachedValues.NodeId, Node, sizeof(Node));
 
-        ExpUuidCachedValues.ClockSeqHiAndReserved =
-            (UCHAR)(EXP_UUID_VARIANT_DCE |
-                    ((ExpUuidSequenceNumber >> 8) & 0x3F));
-        ExpUuidCachedValues.ClockSeqLow =
-            (UCHAR)(ExpUuidSequenceNumber & 0xFF);
+        ExpUuidCacheSequenceNumber();
 
         ExpUuidCachedValues.AllocatedCount = 0;
         ExpUuidCacheValid = TRUE;
