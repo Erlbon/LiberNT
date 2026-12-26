@@ -461,6 +461,60 @@ TestOverlappedReads(
     ok(DeleteFileW(Path), "Deleting %ls failed: %lu\n", Path, GetLastError());
 }
 
+/* A read of the volume finds what was just written to a file, in a buffer that is only aligned to a pointer too */
+static
+VOID
+TestVolumeReads(
+    _Inout_updates_bytes_(CHUNK_SIZE * CHUNK_COUNT) PUCHAR Buffer)
+{
+    STARTING_VCN_INPUT_BUFFER Start = { 0 };
+    RETRIEVAL_POINTERS_BUFFER Pointers;
+    DWORD Sectors, SectorSize, Free, Total, Done;
+    WCHAR VolumePath[] = L"\\\\.\\?:";
+    WCHAR Path[MAX_PATH];
+    LARGE_INTEGER Offset;
+    HANDLE File, Volume;
+    ULONG Shift;
+
+    VolumePath[4] = VolumeRoot[0];
+    StringCchPrintfW(Path, ARRAYSIZE(Path), L"%sdirectio_volume.dat", VolumeRoot);
+    File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    ok(File != INVALID_HANDLE_VALUE, "Creating %ls failed: %lu\n", Path, GetLastError());
+    if (File == INVALID_HANDLE_VALUE)
+        return;
+
+    ok(GetDiskFreeSpaceW(VolumeRoot, &Sectors, &SectorSize, &Free, &Total), "No cluster size: %lu\n", GetLastError());
+    for (Shift = 0; Shift <= sizeof(PVOID); Shift += sizeof(PVOID))
+    {
+        Fill(Buffer, CHUNK_SIZE, 700 + Shift);
+        ok(SetFilePointer(File, 0, NULL, FILE_BEGIN) == 0 && WriteFile(File, Buffer, CHUNK_SIZE, &Done, NULL) && Done == CHUNK_SIZE,
+           "Writing %ls failed: %lu\n", Path, GetLastError());
+        if (!DeviceIoControl(File, FSCTL_GET_RETRIEVAL_POINTERS, &Start, sizeof(Start), &Pointers, sizeof(Pointers), &Done, NULL) &&
+            GetLastError() != ERROR_MORE_DATA)
+        {
+            ok(FALSE, "No extents of %ls: %lu\n", Path, GetLastError());
+            break;
+        }
+
+        Volume = CreateFileW(VolumePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (Volume == INVALID_HANDLE_VALUE)
+        {
+            skip("Opening %ls failed: %lu\n", VolumePath, GetLastError());
+            break;
+        }
+        Offset.QuadPart = Pointers.Extents[0].Lcn.QuadPart * Sectors * SectorSize;
+        FillMemory(Buffer, 2 * OVERLAPPED_BLOCK, 0xCC);
+        ok(SetFilePointerEx(Volume, Offset, NULL, FILE_BEGIN), "Seeking %ls failed: %lu\n", VolumePath, GetLastError());
+        ok(ReadFile(Volume, Buffer + Shift, OVERLAPPED_BLOCK, &Done, NULL) && Done == OVERLAPPED_BLOCK,
+           "Reading %ls into a buffer at +%lu returned %lu bytes, error %lu\n", VolumePath, Shift, Done, GetLastError());
+        ok(Matches(Buffer + Shift, OVERLAPPED_BLOCK, 700 + Shift), "Reading %ls at +%lu missed the write\n", VolumePath, Shift);
+        CloseHandle(Volume);
+    }
+
+    CloseHandle(File);
+    ok(DeleteFileW(Path), "Deleting %ls failed: %lu\n", Path, GetLastError());
+}
+
 START_TEST(DirectIo)
 {
     PUCHAR Buffer;
@@ -480,6 +534,7 @@ START_TEST(DirectIo)
     TestFragmentedTransfers(Buffer);
     TestPastValidData(Buffer);
     TestOverlappedReads(Buffer);
+    TestVolumeReads(Buffer);
     VirtualFree(Buffer, 0, MEM_RELEASE);
 }
 

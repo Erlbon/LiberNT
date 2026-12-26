@@ -427,6 +427,7 @@ typedef struct _FCB
 
     PNtfsFileRecord FileRec;
     BOOLEAN IsVolumeOpen;
+    BOOLEAN FlushedForRead;
     BOOLEAN CleanupComplete;
     BOOLEAN ManageVolumeAccess;
     BOOLEAN RestoreAccess;

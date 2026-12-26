@@ -202,6 +202,18 @@ NtfsForwardVolumeIo(_In_ PVolumeContextBlock VolCB,
     if (!NT_SUCCESS(Status) || Length == 0)
         return NtfsCompleteVolumeIo(Irp, Status);
 
+    /* The first read of a handle has to find what was written before it, and the cache may still hold that */
+    if (!Write && !FileCB->FlushedForRead)
+    {
+        FileCB->FlushedForRead = TRUE;
+        if (!VolCB->VolumeLockOwner)
+        {
+            KeEnterCriticalRegion();
+            NtfsFlushVolume(VolCB, FALSE);
+            KeLeaveCriticalRegion();
+        }
+    }
+
     Status = NtfsLockVolumeIoBuffer(Irp, Length, Write);
     if (!NT_SUCCESS(Status))
         return NtfsCompleteVolumeIo(Irp, Status);
