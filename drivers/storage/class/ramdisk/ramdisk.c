@@ -2239,11 +2239,6 @@ SkipBootSectorProbe:
                 Input->Options.ExportAsCd,
                 DriveExtension->HiddenSectors);
 
-        if (DriveExtension->BytesPerSector > 0)
-        {
-            DeviceObject->AlignmentRequirement = (ULONG)(DriveExtension->BytesPerSector - 1);
-        }
-
         /* Calculate the cylinder size */
         CylinderSize.QuadPart = DriveExtension->BytesPerSector *
                                 DriveExtension->SectorsPerTrack *
