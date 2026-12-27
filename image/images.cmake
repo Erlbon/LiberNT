@@ -63,6 +63,10 @@ if(DEFINED EFI_PLATFORM_ID AND EXISTS "${REACTOS_SOURCE_DIR}/bootloader/arch/${A
         -add $<TARGET_FILE:winload> EFI/LiberNT/Boot/winload.efi
         -add ${REACTOS_BINARY_DIR}/bootloader/image/${_uefi_media_store}/BCD EFI/LiberNT/Boot/BCD)
     set(_uefi_loader_deps bootmgfw winload bootloader${_uefi_media_store}bcd)
+    if(BOOTLOADER_MEMORY_TEST)
+        list(APPEND _uefi_loader_files -add ${BOOTLOADER_MEMORY_TEST} EFI/LiberNT/Boot/memtest.efi)
+        list(APPEND _uefi_loader_deps ${BOOTLOADER_MEMORY_TEST})
+    endif()
     set(_efisys_sectors 16384)
     set_property(GLOBAL PROPERTY BOOTLOADER_UEFI TRUE)
 else()

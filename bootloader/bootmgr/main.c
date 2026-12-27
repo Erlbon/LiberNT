@@ -1082,6 +1082,7 @@ BlMain(VOID)
     BCD_OBJECT BootMgr;
     BOOLEAN Debug;
     PVOID Store;
+    WCHAR Once[BCD_ID_CHARS];
     ULONG Size, Default = 0, DefaultTool = MAXULONG, Sequence, i;
     LONG Timeout;
 
@@ -1107,6 +1108,14 @@ BlMain(VOID)
         BmStoreSize = Size;
         BmGetDescription(BmTitle, RTL_NUMBER_OF(BmTitle));
         BmCount = BmEnumerateEntries(BmEntries, RTL_NUMBER_OF(BmEntries), &Default);
+        if (FwTakeBootOnce(Once, RTL_NUMBER_OF(Once)))
+        {
+            for (i = 0; i < BmCount; i++)
+            {
+                if (_wcsicmp(BmEntries[i].Id, Once) == 0)
+                    Default = i;
+            }
+        }
         Sequence = BmTakeBootSequence();
         if (Sequence != 0)
         {
