@@ -12,6 +12,7 @@
 #define OSL_AFFINITY_ALL        0xFFFFFFFF
 #define OSL_FRAMEBUFFER_VERSION 1
 #define OSL_FRAMEBUFFER_REVISION 6
+#define OSL_MAX_HII_DATABASE    0x1000000
 
 static PCONFIGURATION_COMPONENT_DATA OslComponents[OSL_MAX_COMPONENTS];
 static ULONG OslComponentCount;
@@ -262,6 +263,45 @@ OslAddAcpi(
     }
 }
 
+/*
+ * The descriptions of the firmware's setup screens can only be read before
+ * ExitBootServices, so programs that show the settings find a copy in the registry.
+ */
+static
+VOID
+OslAddHiiDatabase(
+    _In_ PCONFIGURATION_COMPONENT_DATA System)
+{
+    PCM_PARTIAL_RESOURCE_LIST List;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor;
+    ULONG DatabaseSize, Size;
+
+    if (!FwExportHiiDatabase(NULL, &DatabaseSize) || DatabaseSize > OSL_MAX_HII_DATABASE)
+        return;
+
+    List = OslAllocateResourceList(1, DatabaseSize, &Size);
+    if (!List)
+        return;
+
+    Descriptor = &List->PartialDescriptors[0];
+    if (!FwExportHiiDatabase(Descriptor + 1, &DatabaseSize))
+        return;
+
+    List->Version = 1;
+    List->Revision = 1;
+    Descriptor->Type = CmResourceTypeDeviceSpecific;
+    Descriptor->ShareDisposition = CmResourceShareUndetermined;
+    Descriptor->u.DeviceSpecificData.DataSize = DatabaseSize;
+
+    OslCreateComponent(System,
+                       AdapterClass,
+                       MultiFunctionAdapter,
+                       0,
+                       "UEFI HII Database",
+                       List,
+                       Size);
+}
+
 PCONFIGURATION_COMPONENT_DATA
 OslBuildConfigurationTree(
     _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
@@ -298,6 +338,7 @@ OslBuildConfigurationTree(
     }
 
     OslAddAcpi(System);
+    OslAddHiiDatabase(System);
     OslArchAddConfiguration(System);
     return System;
 }
