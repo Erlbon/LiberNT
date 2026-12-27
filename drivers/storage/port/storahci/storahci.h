@@ -349,6 +349,10 @@ typedef struct _AHCI_PORT
     ULONG StartTicks;
     BOOLEAN StartResetRetried;
     PVOID StartTimer;
+
+    STOR_DPC ProbeDpc;
+    BOOLEAN ReportFound;
+    BOOLEAN HeldDevice;
 } AHCI_PORT, *PAHCI_PORT;
 
 typedef struct _AHCI_ADAPTER
@@ -359,5 +363,6 @@ typedef struct _AHCI_ADAPTER
     ULONG PortsImplemented;
     ULONG BusCount;
     BOOLEAN Dma64;
+    BOOLEAN Stopped;
     AHCI_PORT Ports[AHCI_MAX_PORTS];
 } AHCI_ADAPTER, *PAHCI_ADAPTER;

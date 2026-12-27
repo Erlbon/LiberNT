@@ -1,7 +1,7 @@
 /*
  * PROJECT:     LiberNT kernel-mode tests
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     StorAHCI brings its ports up on timer callbacks instead of waiting in the adapter start
+ * PURPOSE:     StorAHCI brings its ports up on timer callbacks, at the adapter start and when a disk is plugged in
  * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
@@ -33,6 +33,7 @@ typedef struct _TEST_PORT_MODEL
 {
     ULONG Registers[AHCI_PORT_REGISTERS_SIZE / sizeof(ULONG)];
     ULONG ComResets;
+    ULONG Errors;
 } TEST_PORT_MODEL;
 
 typedef struct _TEST_TIMER
@@ -57,13 +58,25 @@ static ULONG TestRequestsWhileLocked;
 static PSCSI_REQUEST_BLOCK TestCompletedSrb;
 static UCHAR TestCompletedStatus;
 static ULONG TestEmptyPortsDoneRound;
+static ULONG TestPresentPorts;
+static ULONG TestPlugBeforeEnable;
+static BOOLEAN TestStopping;
+static BOOLEAN TestDpcsInRestart;
+static PSTOR_DPC TestDpcs[AHCI_MAX_PORTS];
+static PVOID TestDpcArguments[AHCI_MAX_PORTS];
+static PHW_DPC_ROUTINE TestDpcRoutine;
+static ULONG TestDpcCount;
+static ULONG TestBusChanges;
+static ULONG TestChangedPath;
+
+static VOID TestRunDpcs(VOID);
 
 static
 BOOLEAN
 TestPortPresent(
     _In_ ULONG Index)
 {
-    return (TEST_PRESENT_PORTS & (1u << Index)) != 0;
+    return (TestPresentPorts & (1u << Index)) != 0;
 }
 
 static
@@ -72,6 +85,48 @@ TestPortNoComm(
     _In_ ULONG Index)
 {
     return (TEST_NO_COMM_PORTS & (1u << Index)) != 0;
+}
+
+static
+VOID
+TestPlug(
+    _In_ ULONG Index)
+{
+    TestPresentPorts |= 1u << Index;
+    TestPorts[Index].Errors |= AHCI_PX_SERR_DIAG_X | AHCI_PX_SERR_DIAG_N;
+}
+
+static
+VOID
+TestUnplug(
+    _In_ ULONG Index)
+{
+    TestPresentPorts &= ~(1u << Index);
+    TestPorts[Index].Errors |= AHCI_PX_SERR_DIAG_N;
+}
+
+static
+ULONG
+TestPortInterruptStatus(
+    _In_ ULONG Index)
+{
+    return ((TestPorts[Index].Errors & AHCI_PX_SERR_DIAG_X) ? AHCI_PX_IS_PCS : 0) |
+           ((TestPorts[Index].Errors & AHCI_PX_SERR_DIAG_N) ? AHCI_PX_IS_PRCS : 0);
+}
+
+static
+ULONG
+TestHbaInterruptStatus(VOID)
+{
+    ULONG Status = 0;
+    ULONG i;
+
+    for (i = 0; i < TEST_PORTS; i++)
+    {
+        if (TestPortInterruptStatus(i) & TestPorts[i].Registers[AHCI_PX_IE / sizeof(ULONG)])
+            Status |= 1u << i;
+    }
+    return Status;
 }
 
 static
@@ -130,6 +185,7 @@ TestReadRegister(
             case AHCI_HBA_PI:
                 return (1u << TEST_PORTS) - 1;
             case AHCI_HBA_IS:
+                return TestHbaInterruptStatus();
             case AHCI_HBA_CAP2:
             case AHCI_HBA_BOHC:
                 return 0;
@@ -157,7 +213,9 @@ TestReadRegister(
         case AHCI_PX_SIG:
             return TestPortPresent(Index) ? AHCI_SIG_ATA : MAXULONG;
         case AHCI_PX_IS:
+            return TestPortInterruptStatus(Index);
         case AHCI_PX_SERR:
+            return Model->Errors;
         case AHCI_PX_CI:
         case AHCI_PX_SACT:
             return 0;
@@ -191,7 +249,31 @@ TestWriteRegister(
             break;
         case AHCI_PX_SCTL:
             if ((Value & AHCI_PX_SCTL_DET_MASK) == AHCI_PX_SCTL_DET_COMRESET)
+            {
                 Model->ComResets++;
+                /* The device answers a COMRESET with a COMINIT, even when the link then fails to come up */
+                if (TestPortPresent(Index) || TestPortNoComm(Index))
+                    Model->Errors |= AHCI_PX_SERR_DIAG_X;
+            }
+            Model->Registers[Register / sizeof(ULONG)] = Value;
+            break;
+        case AHCI_PX_SERR:
+            Model->Errors &= ~Value;
+            if (TestDpcsInRestart)
+            {
+                TestDpcsInRestart = FALSE;
+                TestRunDpcs();
+            }
+            break;
+        case AHCI_PX_IE:
+            /* A start step may run on another processor while the adapter stops */
+            if (TestStopping)
+                ok_eq_long(TestLockDepth, 1);
+            if (Value != 0 && (TestPlugBeforeEnable & (1u << Index)))
+            {
+                TestPlugBeforeEnable &= ~(1u << Index);
+                TestPlug(Index);
+            }
             Model->Registers[Register / sizeof(ULONG)] = Value;
             break;
         case AHCI_PX_CI:
@@ -291,6 +373,41 @@ StorAhciTestNotification(
         case RequestComplete:
             TestCompletedSrb = va_arg(Arguments, PSCSI_REQUEST_BLOCK);
             TestCompletedStatus = TestCompletedSrb->SrbStatus;
+            break;
+
+        case InitializeDpc:
+        {
+            PSTOR_DPC Dpc = va_arg(Arguments, PSTOR_DPC);
+
+            UNREFERENCED_PARAMETER(Dpc);
+            TestDpcRoutine = va_arg(Arguments, PHW_DPC_ROUTINE);
+            break;
+        }
+
+        case IssueDpc:
+        {
+            PSTOR_DPC Dpc = va_arg(Arguments, PSTOR_DPC);
+            PVOID Argument = va_arg(Arguments, PVOID);
+            PVOID Argument2 = va_arg(Arguments, PVOID);
+            PLONG Result = va_arg(Arguments, PLONG);
+            ULONG i;
+
+            UNREFERENCED_PARAMETER(Argument2);
+            for (i = 0; i < TestDpcCount && TestDpcs[i] != Dpc; i++);
+            *Result = i == TestDpcCount;
+            ok(i < RTL_NUMBER_OF(TestDpcs), "too many queued DPCs\n");
+            if (i == TestDpcCount && i < RTL_NUMBER_OF(TestDpcs))
+            {
+                TestDpcs[i] = Dpc;
+                TestDpcArguments[i] = Argument;
+                TestDpcCount++;
+            }
+            break;
+        }
+
+        case BusChangeDetected:
+            TestBusChanges++;
+            TestChangedPath = (ULONG)va_arg(Arguments, int);
             break;
 
         default:
@@ -609,10 +726,132 @@ TestStartAdapter(VOID)
     for (i = 1; i < 5; i++)
         ok_eq_hex(TestInquiry((UCHAR)i), SRB_STATUS_SELECTION_TIMEOUT);
 
-    /* Interrupts are on for the adapter and for each port that has a device */
+    /* Interrupts are on for the adapter and for each port: an empty one reports the disk that is plugged in later */
     ok(TestAbar[AHCI_HBA_GHC / sizeof(ULONG)] & AHCI_GHC_IE, "adapter interrupts are off\n");
     for (i = 0; i < TEST_PORTS; i++)
-        ok_eq_hex(TestPorts[i].Registers[AHCI_PX_IE / sizeof(ULONG)], TestPortPresent(i) ? AHCI_PX_IE_DEFAULT : 0);
+        ok_eq_hex(TestPorts[i].Registers[AHCI_PX_IE / sizeof(ULONG)], TestPortPresent(i) ? AHCI_PX_IE_DEFAULT : AHCI_PX_IS_PRESENCE);
+}
+
+/* Calls the ISR as long as the controller holds the interrupt line up */
+static
+ULONG
+TestDeliverInterrupts(VOID)
+{
+    ULONG Count;
+
+    for (Count = 0; Count < 10; Count++)
+    {
+        if (!(TestAbar[AHCI_HBA_GHC / sizeof(ULONG)] & AHCI_GHC_IE) || TestHbaInterruptStatus() == 0)
+            break;
+        TestLockDepth++;
+        ok(AhciHwInterrupt(&TestAdapter), "the ISR did not claim the interrupt\n");
+        TestLockDepth--;
+    }
+    return Count;
+}
+
+static
+VOID
+TestRunDpcs(VOID)
+{
+    ULONG Count = TestDpcCount;
+    ULONG i;
+
+    TestDpcCount = 0;
+    for (i = 0; i < Count; i++)
+    {
+        TestDpcRoutine(TestDpcs[i], &TestAdapter, TestDpcArguments[i], NULL);
+        ok_eq_long(TestLockDepth, 0);
+    }
+}
+
+static
+VOID
+TestStopAdapter(VOID)
+{
+    TestStopping = TRUE;
+    ok_eq_int(AhciHwAdapterControl(&TestAdapter, ScsiStopAdapter, NULL), ScsiAdapterControlSuccess);
+    TestStopping = FALSE;
+    ok_eq_long(TestLockDepth, 0);
+}
+
+static
+VOID
+TestPlugAfterStart(VOID)
+{
+    /* The COMINIT that answers the driver's own COMRESET is not a new disk */
+    ok_eq_ulong(TestDeliverInterrupts(), 0);
+
+    /* A disk plugged into an empty port is identified, then reported */
+    TestBusChanges = 0;
+    TestPlug(1);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_ulong(TestBusChanges, 1);
+    ok_eq_ulong(TestChangedPath, 1);
+    ok_eq_hex(TestInquiry(1), SRB_STATUS_SUCCESS);
+    ok_eq_hex(TestPorts[1].Registers[AHCI_PX_IE / sizeof(ULONG)], AHCI_PX_IE_DEFAULT);
+
+    /* Storport keeps the unplugged disk's unit, so the next disk on that port must not answer for it */
+    TestUnplug(1);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    ok_eq_ulong(TestBusChanges, 2);
+    TestPlug(1);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_hex(TestInquiry(1), SRB_STATUS_SELECTION_TIMEOUT);
+
+    /* A disk that arrives after the last look at the link, before the interrupts are back on, is not lost */
+    TestBusChanges = 0;
+    TestUnplug(4);
+    TestPlugBeforeEnable = 1u << 4;
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_ulong(TestPlugBeforeEnable, 0);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_ulong(TestBusChanges, 1);
+    ok_eq_hex(TestInquiry(4), SRB_STATUS_SUCCESS);
+
+    /* A probe that comes after the adapter stopped leaves the port alone, and the restart finds the disk */
+    TestBusChanges = 0;
+    TestPlug(2);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestStopAdapter();
+    TestRunDpcs();
+    ok_eq_ulong(TestArmedTimers(), 0);
+    ok_eq_hex(TestPorts[2].Registers[AHCI_PX_IE / sizeof(ULONG)], 0);
+    ok(!(TestPorts[2].Registers[AHCI_PX_CMD / sizeof(ULONG)] & (AHCI_PX_CMD_ST | AHCI_PX_CMD_FRE)),
+       "the stopped port runs\n");
+    ok_eq_int(AhciHwAdapterControl(&TestAdapter, ScsiRestartAdapter, NULL), ScsiAdapterControlSuccess);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_ulong(TestBusChanges, 1);
+    ok_eq_ulong(TestChangedPath, 2);
+    ok_eq_hex(TestInquiry(2), SRB_STATUS_SUCCESS);
+    ok_eq_hex(TestInquiry(0), SRB_STATUS_SUCCESS);
+    ok_eq_hex(TestInquiry(1), SRB_STATUS_SELECTION_TIMEOUT);
+    ok_eq_hex(TestPorts[3].Registers[AHCI_PX_IE / sizeof(ULONG)], AHCI_PX_IS_PRESENCE);
+
+    /* A probe queued before the stop that first runs inside the restart waits until the restart is done */
+    TestBusChanges = 0;
+    TestPlug(3);
+    ok_eq_ulong(TestDeliverInterrupts(), 1);
+    TestStopAdapter();
+    TestDpcsInRestart = TRUE;
+    ok_eq_int(AhciHwAdapterControl(&TestAdapter, ScsiRestartAdapter, NULL), ScsiAdapterControlSuccess);
+    ok_eq_int(TestDpcsInRestart, FALSE);
+    ok_eq_int(TestAdapter.Ports[3].DeviceType, AhciDeviceNone);
+    TestRunDpcs();
+    TestRunTimers();
+    ok_eq_ulong(TestBusChanges, 1);
+    ok_eq_ulong(TestChangedPath, 3);
+    ok_eq_hex(TestInquiry(3), SRB_STATUS_SUCCESS);
+    ok_eq_ulong(TestRequestsWhileLocked, 0);
 }
 
 START_TEST(StorAhciPortStart)
@@ -629,6 +868,12 @@ START_TEST(StorAhciPortStart)
     TestLockDepth = 0;
     TestRequestsWhileLocked = 0;
     TestEmptyPortsDoneRound = 0;
+    TestPresentPorts = TEST_PRESENT_PORTS;
+    TestPlugBeforeEnable = 0;
+    TestStopping = FALSE;
+    TestDpcsInRestart = FALSE;
+    TestDpcRoutine = NULL;
+    TestDpcCount = 0;
 
     RtlZeroMemory(&ConfigInfo, sizeof(ConfigInfo));
     RtlZeroMemory(&Range, sizeof(Range));
@@ -644,9 +889,14 @@ START_TEST(StorAhciPortStart)
     ok_eq_ulong(AhciHwFindAdapter(&TestAdapter, NULL, NULL, NULL, &ConfigInfo, &Reserved3), SP_RETURN_FOUND);
     ok_eq_hex(TestAdapter.PortsImplemented, (1u << TEST_PORTS) - 1);
     if (TestDma != NULL && TestAdapter.PortsImplemented == (1u << TEST_PORTS) - 1)
+    {
         TestStartAdapter();
+        TestPlugAfterStart();
+    }
     else
+    {
         skip(FALSE, "The adapter was not found\n");
+    }
 
     if (TestDma != NULL)
     {

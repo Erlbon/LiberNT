@@ -408,10 +408,16 @@ AhciPortStartFinish(
 
     Port->StartState = AhciStartIdle;
     if (!Found)
+    {
+        /* Without a timer no probe can run, so the port stays silent */
+        if (Port->StartTimer != NULL)
+            AhciPortWrite(Adapter, Port, AHCI_PX_IE, AHCI_PX_IS_PRESENCE);
         return FALSE;
+    }
 
     ASSERT(Port->StartType == AhciDeviceAta || Port->StartType == AhciDeviceAtapi);
     Port->DeviceType = Port->StartType;
+    Port->HeldDevice = TRUE;
     AhciParseIdentify(Port);
     DPRINT1("AHCI port %lu: %s '%s' fw '%s' %I64u sectors of %lu bytes\n", Port->Index,
             Port->DeviceType == AhciDeviceAtapi ? "ATAPI" : "ATA", Port->Model, Port->Firmware,
@@ -419,6 +425,11 @@ AhciPortStartFinish(
 
     AhciPortWrite(Adapter, Port, AHCI_PX_IS, MAXULONG);
     AhciPortWrite(Adapter, Port, AHCI_PX_IE, AHCI_PX_IE_DEFAULT);
+    if (Port->ReportFound)
+    {
+        Port->ReportFound = FALSE;
+        StorPortNotification(BusChangeDetected, Adapter, (UCHAR)Port->Index);
+    }
     return FALSE;
 }
 
@@ -485,7 +496,13 @@ AhciPortStartStep(
                     break;
                 /* A port whose phy never saw a device has nothing to reset */
                 if (Port->StartState == AhciStartWaitReset || (Status & AHCI_PX_SSTS_DET_MASK) != AHCI_PX_SSTS_DET_NO_COMM)
+                {
+                    /* Forget the COMINIT a COMRESET brought, then look once more: a later one raises the interrupt */
+                    AhciPortWrite(Adapter, Port, AHCI_PX_SERR, MAXULONG);
+                    if (AhciLinkShowsDevice(AhciPortRead(Adapter, Port, AHCI_PX_SSTS)))
+                        continue;
                     return AhciPortStartFinish(Adapter, Port, FALSE);
+                }
                 AhciComReset(Adapter, Port);
                 AhciPortStartEnter(Port, AhciStartWaitReset);
                 continue;
@@ -622,6 +639,44 @@ AhciPortStartTimer(
         AhciPortStartArm(Adapter, Port);
 }
 
+static HW_DPC_ROUTINE AhciPortProbeDpc;
+
+/* Probes a port that has had no device yet; the ISR cannot, as storport sets the start timer at DISPATCH_LEVEL at most */
+static
+VOID
+NTAPI
+AhciPortProbeDpc(
+    _In_ PSTOR_DPC Dpc,
+    _In_ PVOID HwDeviceExtension,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PAHCI_ADAPTER Adapter = HwDeviceExtension;
+    PAHCI_PORT Port = SystemArgument1;
+    STOR_LOCK_HANDLE LockHandle;
+    BOOLEAN Started = FALSE;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    ASSERT(Port >= &Adapter->Ports[0] && Port < &Adapter->Ports[AHCI_MAX_PORTS]);
+    ASSERT(Adapter->PortsImplemented & (1u << Port->Index));
+    ASSERT(Port->StartTimer != NULL);
+
+    StorPortAcquireSpinLock(Adapter, InterruptLock, NULL, &LockHandle);
+    if (!Adapter->Stopped && !Port->HeldDevice && Port->StartState == AhciStartIdle)
+    {
+        ASSERT(Port->DeviceType == AhciDeviceNone);
+        ASSERT(Port->ActiveKind == AhciCommandIdle);
+        Port->ReportFound = TRUE;
+        AhciPortStartBegin(Adapter, Port);
+        Started = Port->StartState != AhciStartIdle;
+    }
+    StorPortReleaseSpinLock(Adapter, &LockHandle);
+
+    if (Started && AhciPortStartLockedStep(Adapter, Port))
+        AhciPortStartArm(Adapter, Port);
+}
+
 /* Without Passive, HwInitialize runs this at DIRQL holding the interrupt lock, and the ports are polled */
 static
 BOOLEAN
@@ -638,10 +693,12 @@ AhciStartPorts(
 
         if (!(Adapter->PortsImplemented & (1u << i)))
             continue;
-        if (Passive && Port->StartTimer == NULL &&
-            StorPortInitializeTimer(Adapter, &Port->StartTimer) != STOR_STATUS_SUCCESS)
+        if (Passive && Port->StartTimer == NULL)
         {
-            Port->StartTimer = NULL;
+            if (StorPortInitializeTimer(Adapter, &Port->StartTimer) == STOR_STATUS_SUCCESS)
+                StorPortInitializeDpc(Adapter, &Port->ProbeDpc, AhciPortProbeDpc);
+            else
+                Port->StartTimer = NULL;
         }
         AhciPortStartBegin(Adapter, Port);
     }
@@ -1510,13 +1567,17 @@ AhciHwInterrupt(
 
         if (Status & AHCI_PX_IS_PRESENCE)
         {
-            if (Port->DeviceType != AhciDeviceNone &&
-                (AhciPortRead(Adapter, Port, AHCI_PX_SSTS) & AHCI_PX_SSTS_DET_MASK) != AHCI_PX_SSTS_DET_PRESENT)
+            if (Port->DeviceType != AhciDeviceNone)
             {
-                AhciPortDeviceGone(Adapter, Port);
+                if ((AhciPortRead(Adapter, Port, AHCI_PX_SSTS) & AHCI_PX_SSTS_DET_MASK) != AHCI_PX_SSTS_DET_PRESENT)
+                    AhciPortDeviceGone(Adapter, Port);
+                StorPortNotification(BusChangeDetected, Adapter, (UCHAR)i);
             }
-            /* TODO: probe devices attached after start; only the change is reported */
-            StorPortNotification(BusChangeDetected, Adapter, (UCHAR)i);
+            else if (!Port->HeldDevice && Port->StartTimer != NULL)
+            {
+                StorPortIssueDpc(Adapter, &Port->ProbeDpc, Port, NULL);
+            }
+            /* TODO: probe a port whose device left; storport keeps the old unit, which would then write to the new disk */
         }
 
         if (Port->ActiveKind == AhciCommandIdle)
@@ -1755,9 +1816,23 @@ VOID
 AhciStopAdapter(
     _In_ PAHCI_ADAPTER Adapter)
 {
+    STOR_LOCK_HANDLE LockHandle;
     ULONG i;
 
+    StorPortAcquireSpinLock(Adapter, InterruptLock, NULL, &LockHandle);
+    Adapter->Stopped = TRUE;
     AhciWrite(Adapter, AHCI_HBA_GHC, AhciRead(Adapter, AHCI_HBA_GHC) & ~AHCI_GHC_IE);
+    for (i = 0; i < AHCI_MAX_PORTS; i++)
+    {
+        if (!(Adapter->PortsImplemented & (1u << i)))
+            continue;
+
+        /* A port still starting stops there: its next tick sees no start and arms no other */
+        Adapter->Ports[i].StartState = AhciStartIdle;
+        AhciPortWrite(Adapter, &Adapter->Ports[i], AHCI_PX_IE, 0);
+    }
+    StorPortReleaseSpinLock(Adapter, &LockHandle);
+
     for (i = 0; i < AHCI_MAX_PORTS; i++)
     {
         PAHCI_PORT Port = &Adapter->Ports[i];
@@ -1765,9 +1840,6 @@ AhciStopAdapter(
         if (!(Adapter->PortsImplemented & (1u << i)))
             continue;
 
-        /* A port still starting stops there: its next tick sees no start and arms no other */
-        Port->StartState = AhciStartIdle;
-        AhciPortWrite(Adapter, Port, AHCI_PX_IE, 0);
         if (AhciStopCommandEngine(Adapter, Port, 500 * 1000))
             AhciStopFisReceive(Adapter, Port, 500 * 1000);
         Port->ActiveKind = AhciCommandIdle;
@@ -1780,7 +1852,10 @@ VOID
 AhciRestartAdapter(
     _In_ PAHCI_ADAPTER Adapter)
 {
+    STOR_LOCK_HANDLE LockHandle;
     ULONG i;
+
+    ASSERT(Adapter->Stopped);
 
     /* TODO: bring the ports back on the start timers; a restart still waits for each link and device in turn */
     AhciWrite(Adapter, AHCI_HBA_GHC, AhciRead(Adapter, AHCI_HBA_GHC) | AHCI_GHC_AE);
@@ -1812,7 +1887,18 @@ AhciRestartAdapter(
     }
 
     AhciWrite(Adapter, AHCI_HBA_IS, MAXULONG);
+    StorPortAcquireSpinLock(Adapter, InterruptLock, NULL, &LockHandle);
+    Adapter->Stopped = FALSE;
     AhciWrite(Adapter, AHCI_HBA_GHC, AhciRead(Adapter, AHCI_HBA_GHC) | AHCI_GHC_IE);
+    StorPortReleaseSpinLock(Adapter, &LockHandle);
+
+    for (i = 0; i < AHCI_MAX_PORTS; i++)
+    {
+        PAHCI_PORT Port = &Adapter->Ports[i];
+
+        if ((Adapter->PortsImplemented & (1u << i)) && !Port->HeldDevice && Port->StartTimer != NULL)
+            StorPortIssueDpc(Adapter, &Port->ProbeDpc, Port, NULL);
+    }
 }
 
 static
@@ -1948,6 +2034,7 @@ AhciHwFindAdapter(
     if (Adapter->PortsImplemented == 0)
         Adapter->PortsImplemented = (ULONG)((2ull << (Adapter->Capabilities & AHCI_CAP_NP_MASK)) - 1);
 
+    Adapter->Stopped = FALSE;
     Adapter->BusCount = 0;
     for (i = 0; i < AHCI_MAX_PORTS; i++)
     {
@@ -2003,6 +2090,7 @@ AhciHwFindAdapter(
         Port->Registers = Adapter->Abar + AHCI_PORT_REGISTERS_OFFSET + i * AHCI_PORT_REGISTERS_SIZE;
         Port->StartState = AhciStartIdle;
         Port->StartTimer = NULL;
+        Port->ReportFound = FALSE;
         if (!(Adapter->PortsImplemented & (1u << i)))
             continue;
 
