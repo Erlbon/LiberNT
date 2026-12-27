@@ -259,6 +259,11 @@ FwGetAcpiRootPointer(VOID);
 PVOID
 FwGetSmbiosEntryPoint(VOID);
 
+BOOLEAN
+FwExportHiiDatabase(
+    _Out_writes_bytes_opt_(*Size) PVOID Buffer,
+    _Inout_ PULONG Size);
+
 /* Gives an address to the network cards the firmware left without one, for whichever driver the system has */
 VOID
 FwPrepareNetworkAdapters(VOID);

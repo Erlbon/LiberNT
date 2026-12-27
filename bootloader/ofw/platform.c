@@ -1027,6 +1027,16 @@ FwPrepareNetworkAdapters(VOID)
 {
 }
 
+BOOLEAN
+FwExportHiiDatabase(
+    _Out_writes_bytes_opt_(*Size) PVOID Buffer,
+    _Inout_ PULONG Size)
+{
+    UNREFERENCED_PARAMETER(Buffer);
+    *Size = 0;
+    return FALSE;
+}
+
 PVOID
 FwGetSmbiosEntryPoint(VOID)
 {

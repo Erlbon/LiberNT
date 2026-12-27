@@ -42,6 +42,22 @@ typedef struct _FW_GOP_TRANSFORM
     EFI_GRAPHICS_OUTPUT_PROTOCOL* LinearGop;
 } FW_GOP_TRANSFORM, *PFW_GOP_TRANSFORM;
 
+typedef struct _FW_HII_DATABASE_PROTOCOL FW_HII_DATABASE_PROTOCOL;
+
+/* UEFI 2.10 section 34.8.1: only the call used here has its real type. */
+struct _FW_HII_DATABASE_PROTOCOL
+{
+    PVOID NewPackageList;
+    PVOID RemovePackageList;
+    PVOID UpdatePackageList;
+    PVOID ListPackageLists;
+    EFI_STATUS (EFIAPI *ExportPackageLists)(
+        const FW_HII_DATABASE_PROTOCOL* This,
+        PVOID Handle,
+        UINTN* BufferSize,
+        PVOID Buffer);
+};
+
 const USHORT FwApplicationSubsystem = IMAGE_SUBSYSTEM_EFI_APPLICATION;
 /* UEFI 2.10 section 2.1.1: 32-bit ARM applications carry the Thumb mixed machine type. */
 const BOOLEAN FwUefiFirmware = TRUE;
@@ -58,6 +74,8 @@ static EFI_GUID FwDevicePathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
 static EFI_GUID FwPciIoGuid = EFI_PCI_IO_PROTOCOL_GUID;
 static EFI_GUID FwEdidActiveGuid = EFI_EDID_ACTIVE_PROTOCOL_GUID;
 static EFI_GUID FwSystemResourceTableGuid = EFI_SYSTEM_RESOURCE_TABLE_GUID;
+static EFI_GUID FwHiiDatabaseGuid =
+    {0xef9fc172, 0xa1b2, 0x4693, {0xb3, 0x27, 0x6d, 0x32, 0xfc, 0x41, 0x60, 0x42}};
 static EFI_GUID FwGraphicsOutputTransformGuid =
     {0xac775d0f, 0x1199, 0x42e2, {0x92, 0x00, 0x71, 0xdc, 0x78, 0xaa, 0x65, 0xbb}};
 
@@ -89,6 +107,27 @@ VOID
 FwPrepareNetworkAdapters(VOID)
 {
     UefiLattePandaPrepareNic();
+}
+
+BOOLEAN
+FwExportHiiDatabase(
+    _Out_writes_bytes_opt_(*Size) PVOID Buffer,
+    _Inout_ PULONG Size)
+{
+    FW_HII_DATABASE_PROTOCOL* Hii;
+    UINTN Length = Buffer ? *Size : 0;
+    EFI_STATUS Status;
+
+    *Size = 0;
+    if (EFI_ERROR(GlobalSystemTable->BootServices->LocateProtocol(&FwHiiDatabaseGuid, NULL, (VOID**)&Hii)))
+        return FALSE;
+
+    Status = Hii->ExportPackageLists(Hii, NULL, &Length, Buffer);
+    if (Buffer ? EFI_ERROR(Status) : Status != EFI_BUFFER_TOO_SMALL)
+        return FALSE;
+
+    *Size = (ULONG)Length;
+    return TRUE;
 }
 
 PVOID
