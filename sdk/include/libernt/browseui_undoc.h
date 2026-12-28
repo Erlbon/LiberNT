@@ -146,6 +146,16 @@ typedef struct ExplorerCommandLineParseResults
 #define WM_EXPLORER_OPEN_NEW_WINDOW (WM_USER+11)
 #define WM_EXPLORER_1037 (WM_USER+13)
 
+/* Set on the desktop window that handles WM_EXPLORER_OPEN_NEW_WINDOW: another program can own the shell window */
+#define EXPLORER_DESKTOP_PROP L"ExplorerDesktop"
+
+static __inline HWND GetExplorerDesktop(void)
+{
+    HWND hwndShell = GetShellWindow();
+
+    return hwndShell && GetPropW(hwndShell, EXPLORER_DESKTOP_PROP) ? hwndShell : NULL;
+}
+
 void WINAPI InitOCHostClass(long param8);
 long WINAPI SHOpenFolderWindow(PIE_THREAD_PARAM_BLOCK parameters);
 void WINAPI SHCreateSavedWindows(void);

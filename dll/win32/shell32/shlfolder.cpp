@@ -581,7 +581,7 @@ OpenFolderWindowInShell(PCIDLIST_ABSOLUTE pidlItem)
 {
     EXPLORER_CMDLINE_PARSE_RESULTS Results = { 0 };
 
-    if (!GetShellWindow())
+    if (!GetExplorerDesktop())
         return FALSE;
     Results.dwFlags = SH_EXPLORER_CMDLINE_FLAG_IDLIST | SH_EXPLORER_CMDLINE_FLAG_SELECT;
     Results.nCmdShow = SW_SHOWNORMAL;

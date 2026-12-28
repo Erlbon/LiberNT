@@ -52,6 +52,20 @@ HRESULT STDMETHODCALLTYPE CExecuteFolder::SetDirectory(LPCWSTR pszDirectory)
     return S_OK;
 }
 
+static HRESULT
+OpenInNewExplorer(IShellItem *Item, BOOL Explore, INT Show)
+{
+    CComHeapPtr<WCHAR> Name;
+    CStringW Parameters;
+    HRESULT hr = Item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &Name);
+
+    if (FAILED_UNEXPECTEDLY(hr))
+        return hr;
+    Parameters.Format(L"%s\"%s\"", Explore ? L"/e," : L"", (PCWSTR)Name);
+    INT_PTR Result = (INT_PTR)ShellExecuteW(NULL, NULL, L"explorer.exe", Parameters, NULL, Show);
+    return Result > 32 ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
 HRESULT STDMETHODCALLTYPE CExecuteFolder::Execute()
 {
     EXPLORER_CMDLINE_PARSE_RESULTS Results = { 0 };
@@ -71,7 +85,7 @@ HRESULT STDMETHODCALLTYPE CExecuteFolder::Execute()
         return hr;
     proxy = FindShellProxy(Pidl);
     if (!proxy)
-        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        return OpenInNewExplorer(Item, m_Explore, m_Show);
     GetWindowThreadProcessId(proxy, &proxyPid);
     if (proxyPid == GetCurrentProcessId() && m_ReuseOpen && !m_HasParameters &&
         !m_KeyState && m_Show == SW_SHOWNORMAL &&
