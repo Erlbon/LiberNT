@@ -287,6 +287,12 @@ BOOLEAN
 FwGetTime(
     _Out_ PTIME_FIELDS Time);
 
+/* The boot entry a running system asked to start once, through a firmware variable; the request is removed */
+BOOLEAN
+FwTakeBootOnce(
+    _Out_writes_z_(Chars) PWSTR Id,
+    _In_ ULONG Chars);
+
 PCWSTR
 FwGetLoadOptions(
     _Out_ PULONG Chars);

@@ -125,8 +125,10 @@ BmStartApplication(
     if (!NT_SUCCESS(RtlImageNtHeaderEx(0, Image, Size, &NtHeaders)) ||
         ((NtHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_NATIVE) &&
          (NtHeaders->FileHeader.Machine != FwApplicationMachine)) ||
-        BmImageChecksum(Image, Size, NtHeaders->OptionalHeader.CheckSum) !=
-            NtHeaders->OptionalHeader.CheckSum)
+        /* Applications for UEFI are often built without a checksum */
+        (NtHeaders->OptionalHeader.CheckSum != 0 &&
+         BmImageChecksum(Image, Size, NtHeaders->OptionalHeader.CheckSum) !=
+             NtHeaders->OptionalHeader.CheckSum))
     {
         FwPrint(L"%s is not a valid boot application.\r\n", Path);
         FwFreePages(Image, Size);

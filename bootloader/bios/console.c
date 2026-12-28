@@ -632,6 +632,16 @@ FwInputTimerExpired(VOID)
 }
 
 BOOLEAN
+FwTakeBootOnce(
+    _Out_writes_z_(Chars) PWSTR Id,
+    _In_ ULONG Chars)
+{
+    UNREFERENCED_PARAMETER(Id);
+    UNREFERENCED_PARAMETER(Chars);
+    return FALSE;
+}
+
+BOOLEAN
 FwFirmwareSetupSupported(VOID)
 {
     return FALSE;

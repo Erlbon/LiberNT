@@ -9,6 +9,7 @@ set(BOOTLOADER_TIMEOUT 3 CACHE STRING "Seconds the boot menu waits before starti
 option(BOOTLOADER_DISPLAY_MENU "Show the boot menu even with a single entry" ON)
 option(BOOTLOADER_SCREEN_LOG_ENTRY "Add a second entry to the boot menu of the disk images that writes the boot log to the screen" OFF)
 option(BOOTLOADER_KERNEL_DEBUG "Start the boot manager, the OS loader and the kernel with debug output on serial, screen and log file, and verbose loading; debug builds always keep the serial port" ${DBG})
+set(BOOTLOADER_MEMORY_TEST "" CACHE FILEPATH "UEFI memory test (.efi) the boot menu of the media offers; empty leaves the entry out")
 set(BOOTLOADER_LOAD_OPTIONS "KDWATCHDOG=0" CACHE STRING "Extra kernel load options of the default entry")
 # A medium the system cannot write to, such as a RAM disk on a machine with no
 # storage driver, keeps no log file; those boards ask for the screen instead.
@@ -222,6 +223,20 @@ set(BCD_WINPE_ELEMENT
     "BCD,\"BCD00000000\\Objects\\${BCD_OS_ENTRY}\\Elements\\26000022\",\"Element\",0x1,01")
 
 function(bootloader_media _target _directory _image)
+    set(_system_display_order "${BCD_DISPLAY_ORDER}")
+    set(_memory_test_options)
+    if(BOOTLOADER_MEMORY_TEST)
+        # The id every BCD store has for its memory test
+        set(_memory_test_id "{b2721d73-1db4-4c62-bf78-c548a880142d}")
+        string(APPEND BCD_DISPLAY_ORDER ",\"${_memory_test_id}\"")
+        set(_object "BCD,\"BCD00000000\\Objects\\${_memory_test_id}")
+        string(APPEND BCD_HTTP_ENTRY "
+${_object}\\Description\",\"Type\",0x00010001,0x10200003
+${_object}\\Elements\\11000001\",\"Element\",0x1,${BCD_BOOT_DEVICE}
+${_object}\\Elements\\12000002\",\"Element\",,\"\\EFI\\LiberNT\\Boot\\memtest.efi\"
+${_object}\\Elements\\12000004\",\"Element\",,\"Memory test\"")
+        set(_memory_test_options -add ${BOOTLOADER_MEMORY_TEST} EFI/LiberNT/Boot/memtest.efi)
+    endif()
     bootloader_bcd_store(${_directory})
     string(UUID _disk NAMESPACE ${BOOTLOADER_ID_NAMESPACE} NAME "LiberNT ${_target}" TYPE SHA1)
     string(SUBSTRING "${_disk}" 0 8 _signature)
@@ -233,6 +248,7 @@ function(bootloader_media _target _directory _image)
     if(TARGET winloadpcat AND NOT MSVC)
         set(BCD_BOOTMGR_PATH_ELEMENT "")
         set(BCD_HTTP_ENTRY "")
+        set(BCD_DISPLAY_ORDER "${_system_display_order}")
         set(BCD_LOADER_PATH "\\boot\\winload.exe")
         bootloader_bcd_store(${_directory}/pcat)
         set(_bios_boot_options
@@ -255,6 +271,7 @@ function(bootloader_media _target _directory _image)
             -add $<TARGET_FILE:bootmgfw> EFI/BOOT/${_efi_name}
             -add $<TARGET_FILE:winload> EFI/LiberNT/Boot/winload.efi
             -add ${_directory}/BCD EFI/LiberNT/Boot/BCD
+            ${_memory_test_options}
         COMMAND ${CMAKE_COMMAND} -DMODE=list
             -DBASE=${REACTOS_BINARY_DIR}/boot/livecd.$<CONFIG>.lst
             -DOPTIONAL=${REACTOS_BINARY_DIR}/boot/livecd.optional.$<CONFIG>.lst
