@@ -14,6 +14,7 @@ list(APPEND SOURCE
     MinimizeTarget.c
     OpenFolderCalls.c
     OpenFolderHotkey.c
+    OpenFolderOtherShell.c
     QuickLinks.c
     RoundShapes.c
     RunOnce.c

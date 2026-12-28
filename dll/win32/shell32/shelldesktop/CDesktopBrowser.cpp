@@ -828,6 +828,8 @@ HRESULT CDesktopBrowser::Initialize(IShellDesktopTray *ShellDesk)
     Create(NULL, NULL, szProgmanWindowName, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW);
     if (!m_hWnd)
         return E_FAIL;
+    if (!SetPropW(m_hWnd, EXPLORER_DESKTOP_PROP, m_hWnd))
+        return E_FAIL;
     ChangeWindowMessageFilterEx(m_hWnd, WM_EXPLORER_OPEN_NEW_WINDOW, MSGFLT_ALLOW, NULL);
 
     DEV_BROADCAST_DEVICEINTERFACE_W Filter = { sizeof(Filter), DBT_DEVTYP_DEVICEINTERFACE };
@@ -1691,6 +1693,7 @@ LRESULT CDesktopBrowser::OnDestroy(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL
     }
     DesktopVolumesStop(m_Volumes);
     m_Volumes = NULL;
+    RemovePropW(m_hWnd, EXPLORER_DESKTOP_PROP);
     if (m_hWndRaised)
     {
         ::DestroyWindow(m_hWndRaised);

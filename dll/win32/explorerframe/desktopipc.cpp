@@ -89,7 +89,7 @@ HWND FindShellProxy(LPITEMIDLIST pidl)
     /* Try to find the desktop of the main explorer process */
     if (!g_SeparateFolders)
     {
-        HWND shell = GetShellWindow();
+        HWND shell = GetExplorerDesktop();
 
         if (shell)
         {
