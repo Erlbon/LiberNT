@@ -21,7 +21,7 @@
 #define IWL_MCC_RESP_V3_HEADER      16
 #define IWL_MCC_RESP_MCC            4
 #define IWL_MCC_RESP_N_CHANNELS     12
-#define IWL_MCC_RESP_MAX            (IWL_MCC_RESP_V3_HEADER + 4 * IWL_NVM_NUM_CHANNELS)
+#define IWL_MCC_RESP_MAX            (IWL_MCC_RESP_V3_HEADER + 4 * IWL_NVM_NUM_CHANNELS_EXT)
 
 static
 ULONG
@@ -42,7 +42,7 @@ IwlSendDevicePower(IWL_DEVICE *Dev)
 /*
  * iwl_mvm_init_mcc with no stored country: ask the firmware for its current profile ("ZZ"; the
  * firmware supports API_WIFI_MCC_UPDATE, so the source is GET_CURRENT) and keep the per-channel
- * flags, one per entry of iwl_nvm_channels. The response is version 3: the firmware does not
+ * flags, one per channel of the NVM's list. The response is version 3: the firmware does not
  * advertise MCC_UPDATE_11AX_SUPPORT. No BIOS country is read.
  */
 NDIS_STATUS
@@ -54,6 +54,9 @@ IwlInitMcc(IWL_DEVICE *Dev)
     ULONG Channels, Index, Valid = 0;
     USHORT Mcc;
     NDIS_STATUS Status;
+
+    if (Dev->LarDisabled)
+        return NDIS_STATUS_SUCCESS;
 
     Cmd[0] = (UCHAR)IWL_MCC_ZZ;
     Cmd[1] = (UCHAR)(IWL_MCC_ZZ >> 8);
@@ -68,7 +71,7 @@ IwlInitMcc(IWL_DEVICE *Dev)
         goto Done;
 
     Channels = IwlLe32(Resp + IWL_MCC_RESP_N_CHANNELS);
-    if (RespLength < IWL_MCC_RESP_V3_HEADER || Channels > IWL_NVM_NUM_CHANNELS ||
+    if (RespLength < IWL_MCC_RESP_V3_HEADER || Channels > IWL_NVM_CHANNELS(Dev) ||
         RespLength != IWL_MCC_RESP_V3_HEADER + 4 * Channels)
     {
         DPRINT1("IWL7000: unexpected MCC response: %lu bytes, %lu channels\n", RespLength, Channels);

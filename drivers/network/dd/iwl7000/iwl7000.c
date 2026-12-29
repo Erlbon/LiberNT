@@ -103,7 +103,10 @@ IwlRunInit(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     return Status;
 }
 
-/* iwl_mvm_load_rt_fw and the first commands of iwl_mvm_up, up to DQA */
+/*
+ * iwl_mvm_load_rt_fw, the commands of iwl_mvm_up and those of adding the station interface.
+ * TODO: Smart Fifo, LTR and the cTDP power budget, which Linux also sets up for the 9260
+ */
 static
 NDIS_STATUS
 IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
@@ -112,13 +115,7 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 
     Status = IwlStep("REGULAR image", IwlStartFirmware(Dev, &Fw->Images[IwlUcodeRegular], Fw->PhyConfig));
     if (Status == NDIS_STATUS_SUCCESS && Dev->Is9000)
-    {
         Status = IwlStep("firmware paging", IwlInitPaging(Dev, &Fw->Images[IwlUcodeRegular]));
-        if (Status == NDIS_STATUS_SUCCESS)
-            DPRINT1("IWL7000: the 9260 firmware runs; the driver goes no further with this card yet\n");
-        /* TODO: the commands below, the scan and the data path are not ported to the 9260 firmware */
-        return Status == NDIS_STATUS_SUCCESS ? NDIS_STATUS_NOT_SUPPORTED : Status;
-    }
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("TX antenna", IwlSendTxAntConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
@@ -127,14 +124,20 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("PHY config (REGULAR)", IwlSendPhyConfig(Dev, Fw, IwlUcodeRegular));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS && IWL_FW_HAS_BIT(Fw->Capa, IWL_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT))
+        Status = IwlStep("SoC latency", IwlSendSocLatency(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("DQA enable", IwlSendDqaEnable(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("aux station", IwlAddAuxSta(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS && Dev->Is9000)
+        Status = IwlStep("temperature thresholds", IwlSendTempThresholds(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("device power", IwlSendDevicePower(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
+    if (Status == NDIS_STATUS_SUCCESS && IWL_FW_HAS_BIT(Fw->Capa, IWL_UCODE_TLV_CAPA_UMAC_SCAN))
+        Status = IwlStep("scan configuration", IwlSendScanConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("MAC context", IwlAddMacContext(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
@@ -352,7 +355,8 @@ IwlMiniportInitializeEx(
         DPRINT1("IWL7000: this card is not supported\n");
         goto Fail;
     }
-    Dev->StayLoaded = IwlReadEnableAdapter(Dev);
+    /* TODO: connecting and the data path are not ported to the 9260, so it only gets the probe boot */
+    Dev->StayLoaded = !Dev->Is9000 && IwlReadEnableAdapter(Dev);
     Status = IwlBringUp(Dev);
     if (Dev->StayLoaded && Status == NDIS_STATUS_SUCCESS)
     {

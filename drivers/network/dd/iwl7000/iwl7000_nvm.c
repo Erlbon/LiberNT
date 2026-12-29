@@ -22,6 +22,11 @@
 #define IWL_NVM_SW_SECTION          1
 #define IWL_NVM_RADIO_CFG_WORD      1
 #define IWL_NVM_PHY_SKU_SECTION     12
+#define IWL_NVM_REGULATORY_SECTION  3
+#define IWL_NVM_LAR_WORD_OLD        0x4C7       /* below NVM version 0xE39 */
+#define IWL_NVM_LAR_WORD            0x507
+#define IWL_NVM_LAR_VERSION         0xE39
+#define IWL_NVM_LAR_ENABLED         0x7
 
 static
 USHORT
@@ -136,13 +141,14 @@ IwlReadMacRegisters(IWL_DEVICE *Dev, ULONG Reg0, ULONG Reg1)
 /*
  * The extended NVM of the 9000 family: the MAC address is in registers, the one the board maker
  * fused before the one in the OTP (iwl_set_hw_address_from_csr), and the PHY SKU section starts
- * with the 32-bit radio configuration.
+ * with the 32-bit radio configuration. The regulatory section says whether the firmware keeps the
+ * channel rules (LAR); if not, the channel flags at its start apply (iwl_parse_nvm_data).
  */
 static
 NDIS_STATUS
 IwlReadNvm9000(IWL_DEVICE *Dev, PUCHAR Nvm)
 {
-    ULONG Length, RadioCfg;
+    ULONG Length, RadioCfg, LarWord, i;
     NDIS_STATUS Status;
 
     IwlReadMacRegisters(Dev, IWL_CSR_MAC_ADDR0_STRAP, IWL_CSR_MAC_ADDR1_STRAP);
@@ -163,6 +169,30 @@ IwlReadNvm9000(IWL_DEVICE *Dev, PUCHAR Nvm)
     RadioCfg = IwlGet32(Nvm);
     Dev->NvmValidTxAnt = (RadioCfg >> 24) & 0xF;
     Dev->NvmValidRxAnt = (RadioCfg >> 28) & 0xF;
+
+    Status = IwlReadNvmSection(Dev, IWL_NVM_SW_SECTION, Nvm, IWL_NVM_SIZE_MAX, &Length);
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+    if (Length < sizeof(ULONG))
+        return NDIS_STATUS_FAILURE;
+    LarWord = IwlGet32(Nvm) < IWL_NVM_LAR_VERSION ? IWL_NVM_LAR_WORD_OLD : IWL_NVM_LAR_WORD;
+
+    Status = IwlReadNvmSection(Dev, IWL_NVM_REGULATORY_SECTION, Nvm, IWL_NVM_SIZE_MAX, &Length);
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+    if (Length < (LarWord + 1) * sizeof(USHORT))
+    {
+        DPRINT1("IWL7000: the regulatory NVM section has only %lu bytes\n", Length);
+        return NDIS_STATUS_FAILURE;
+    }
+
+    Dev->LarDisabled = !(IwlLe16(Nvm + LarWord * sizeof(USHORT)) & IWL_NVM_LAR_ENABLED);
+    if (Dev->LarDisabled)
+    {
+        DPRINT1("IWL7000: the NVM gives the channel rules\n");
+        for (i = 0; i < IWL_NVM_NUM_CHANNELS_EXT; i++)
+            Dev->ChannelFlags[i] = IwlLe16(Nvm + i * sizeof(USHORT));
+    }
     return NDIS_STATUS_SUCCESS;
 }
 

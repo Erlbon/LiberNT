@@ -12,6 +12,7 @@
 #define IWL_ADD_STA_SUCCESS     0x1
 #define IWL_ADD_STA_STATUS_MASK 0xFF
 #define IWL_STA_AUX_ACTIVITY    4
+#define IWL_MAC_INDEX_AUX       4
 
 /*
  * ADD_STA_CMD_API_S_VER_7 is 44 bytes; with API_STA_TYPE the firmware wants the 48-byte version 10,
@@ -21,6 +22,7 @@
 #define IWL_ADD_STA_CMD_V7_SIZE 44
 #define IWL_ADD_STA_CMD_SIZE    48
 #define IWL_ADD_STA_TID_DISABLE 2
+#define IWL_ADD_STA_MAC_ID      4
 #define IWL_ADD_STA_STA_ID      16
 #define IWL_ADD_STA_STATION_TYPE 35
 #define IWL_ADD_STA_TFD_MSK     40
@@ -54,6 +56,9 @@ IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     Cmd[IWL_ADD_STA_TFD_MSK + 3] = (UCHAR)(QueueMask >> 24);
     if (HasStaType)
         Cmd[IWL_ADD_STA_STATION_TYPE] = IWL_STA_AUX_ACTIVITY;
+    /* Linux names this MAC on every card; the 7000 family has only been run with 0 here */
+    if (Dev->Is9000)
+        Cmd[IWL_ADD_STA_MAC_ID] = IWL_MAC_INDEX_AUX;
 
     NdisStatus = IwlSendCommand(Dev, IWL_ADD_STA_CMD, Cmd, Size, NULL, 0, &Status, sizeof(Status), &StatusLength);
     if (NdisStatus != NDIS_STATUS_SUCCESS)

@@ -56,6 +56,8 @@ typedef struct _IWL_FW_IMAGE
 #define IWL_FW_CAPA_WORDS           4
 #define IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT 67
 #define IWL_UCODE_TLV_CAPA_UMAC_SCAN        2
+#define IWL_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT  9
+#define IWL_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT      37
 
 /* API flag n (IWL_UCODE_TLV_API_*) is bit (n % 32) of Api[n / 32] */
 #define IWL_UCODE_TLV_API_STA_TYPE          30

@@ -282,6 +282,8 @@
 #define IWL_AUX_STA_ID              0          /* the first free station id, which is what Linux picks on a fresh firmware */
 #define IWL_AP_STA_ID               1           /* the AP, next after the aux station */
 #define IWL_NVM_NUM_CHANNELS        39         /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
+#define IWL_NVM_NUM_CHANNELS_EXT    51         /* iwl_ext_nvm_channels, the 9000 family: 14 at 2.4 GHz, 37 at 5 GHz */
+#define IWL_NVM_CHANNELS(Dev)       ((Dev)->Is9000 ? IWL_NVM_NUM_CHANNELS_EXT : IWL_NVM_NUM_CHANNELS)
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
 #define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
@@ -547,7 +549,8 @@ typedef struct _IWL_DEVICE
     ULONG NvmValidTxAnt;                /* from the NVM radio configuration, 0 = not read */
     ULONG NvmValidRxAnt;
     USHORT Mcc;                         /* country code from the firmware, two ASCII letters */
-    USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS];  /* NVM_CHANNEL_* flags in iwl_nvm_channels order */
+    BOOLEAN LarDisabled;                /* the NVM of a 9000 family card turns the firmware's regulatory code off and gives ChannelFlags itself */
+    USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS_EXT];  /* NVM_CHANNEL_* flags, IWL_NVM_CHANNELS(Dev) of them in the NVM's channel order */
     volatile LONG InitComplete;         /* INIT_COMPLETE_NOTIF seen */
     UCHAR RxPhyInfo[IWL_RX_PHY_INFO_SIZE];  /* last REPLY_RX_PHY_CMD payload, valid for the next REPLY_RX_MPDU_CMD */
     volatile LONG ScanStatus;           /* 0 = running, else the status of SCAN_OFFLOAD_COMPLETE (1 = completed, 2 = aborted) */
@@ -621,6 +624,8 @@ NDIS_STATUS IwlSendBtConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSendTxAntConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSendPhyConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, IWL_UCODE_TYPE Image);
 NDIS_STATUS IwlSendDqaEnable(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSendSocLatency(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSendTempThresholds(IWL_DEVICE *Dev);
 NDIS_STATUS IwlWaitInitComplete(IWL_DEVICE *Dev);
 NDIS_STATUS IwlPhyDbSend(IWL_DEVICE *Dev);
 VOID IwlPhyDbFree(IWL_DEVICE *Dev);
@@ -638,6 +643,7 @@ NDIS_STATUS NTAPI IwlMiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDI
 VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId);
 
 /* iwl7000_scan.c */
+NDIS_STATUS IwlSendScanConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params);
 BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlStartScanThread(IWL_DEVICE *Dev);
