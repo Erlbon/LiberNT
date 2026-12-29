@@ -25,25 +25,33 @@ IwlDmaHiAddr(NDIS_PHYSICAL_ADDRESS Pa)
     return (UCHAR)(Pa.HighPart & 0xF);
 }
 
+/* The DPC puts the mask back when it is done, so IntMask and the register change together */
+static
+VOID
+IwlSetInterruptMask(IWL_DEVICE *Dev, ULONG Mask)
+{
+    NdisAcquireSpinLock(&Dev->NicLock);
+    Dev->IntMask = Mask;
+    IwlWrite32(Dev, IWL_CSR_INT_MASK, Mask);
+    NdisReleaseSpinLock(&Dev->NicLock);
+}
+
 VOID
 IwlEnableInterrupts(IWL_DEVICE *Dev)
 {
-    Dev->IntMask = IWL_CSR_INI_SET_MASK;
-    IwlWrite32(Dev, IWL_CSR_INT_MASK, Dev->IntMask);
+    IwlSetInterruptMask(Dev, IWL_CSR_INI_SET_MASK);
 }
 
 VOID
 IwlEnableFwLoadInt(IWL_DEVICE *Dev)
 {
-    Dev->IntMask = IWL_CSR_INT_BIT_FH_TX;
-    IwlWrite32(Dev, IWL_CSR_INT_MASK, Dev->IntMask);
+    IwlSetInterruptMask(Dev, IWL_CSR_INT_BIT_FH_TX);
 }
 
 VOID
 IwlDisableInterrupts(IWL_DEVICE *Dev)
 {
-    Dev->IntMask = 0;
-    IwlWrite32(Dev, IWL_CSR_INT_MASK, 0);
+    IwlSetInterruptMask(Dev, 0);
     IwlWrite32(Dev, IWL_CSR_INT, 0xFFFFFFFF);
     IwlWrite32(Dev, IWL_CSR_FH_INT_STATUS, 0xFFFFFFFF);
 }
@@ -415,7 +423,9 @@ IwlInterruptDpc(
     }
 
     /* Unmask again: only FH_TX while the firmware loads, everything once it has run */
-    IwlWrite32(Dev, IWL_CSR_INT_MASK, Mask);
+    NdisAcquireSpinLock(&Dev->NicLock);
+    IwlWrite32(Dev, IWL_CSR_INT_MASK, Dev->IntMask);
+    NdisReleaseSpinLock(&Dev->NicLock);
 }
 
 NDIS_STATUS

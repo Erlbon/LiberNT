@@ -10,6 +10,7 @@
 
 static ULONG ReadRegister(volatile ULONG *Register);
 static VOID WriteRegister(volatile ULONG *Register, ULONG Value);
+static LONG Exchange(volatile LONG *Target, LONG Value);
 
 #undef READ_REGISTER_ULONG
 #undef WRITE_REGISTER_ULONG
@@ -23,7 +24,10 @@ static VOID WriteRegister(volatile ULONG *Register, ULONG Value);
 #include "drivers/network/dd/iwl7000/iwl7000_load.c"
 #include "drivers/network/dd/iwl7000/iwl7000_tx.c"
 #include "drivers/network/dd/iwl7000/iwl7000_nvm.c"
+#undef InterlockedExchange
+#define InterlockedExchange Exchange
 #include "drivers/network/dd/iwl7000/iwl7000_rx.c"
+#undef InterlockedExchange
 
 #define HW_REV_9260     0x321
 #define HW_REV_7265D    0x210
@@ -51,6 +55,7 @@ static UCHAR Command[600];
 static ULONG CommandLength, Commands;
 static UCHAR PhySku[16];
 static ULONG ScanPackets;
+static BOOLEAN Race;
 
 static PVOID FromPa(ULONGLONG Pa, ULONG Length)
 {
@@ -224,6 +229,20 @@ static VOID WriteRegister(volatile ULONG *Register, ULONG Value)
     {
         Execute(Value & 0xFF);
     }
+}
+
+/* The thread that loads the firmware goes on as soon as the DPC has told it that a chunk is in */
+static LONG Exchange(volatile LONG *Target, LONG Value)
+{
+    LONG Old = *Target;
+
+    *Target = Value;
+    if (Race && Target == &Dev.FhTxDone && Value)
+    {
+        Race = FALSE;
+        IwlEnableInterrupts(&Dev);
+    }
+    return Old;
 }
 
 static VOID Interrupt(VOID)
@@ -611,6 +630,19 @@ static VOID Test7265(VOID)
     HOST_CHECK(Resets == 1 && !Csr[IWL_CSR_INT_MASK / 4] && Prph[0x3008 / 4] == 0x200);
 }
 
+/* The loader enables every interrupt while the DPC of the last chunk still runs: the DPC must not take that back */
+static VOID TestInterruptMaskRace(VOID)
+{
+    NewCard(HW_REV_9260);
+    IwlIdentify(&Dev);
+    IwlEnableFwLoadInt(&Dev);
+    Csr[IWL_CSR_INT / 4] = IWL_CSR_INT_BIT_FH_TX;
+    Race = TRUE;
+    Interrupt();
+    HOST_CHECK(!Race && Dev.FhTxDone);
+    HOST_CHECK_MSG(Csr[IWL_CSR_INT_MASK / 4] == IWL_CSR_INI_SET_MASK, "the mask is %#x", Csr[IWL_CSR_INT_MASK / 4]);
+}
+
 int main(void)
 {
     TestParser();
@@ -625,5 +657,6 @@ int main(void)
     TestShippedFile();
     TestReceive();
     Test7265();
+    TestInterruptMaskRace();
     return HOST_CHECK_DONE();
 }

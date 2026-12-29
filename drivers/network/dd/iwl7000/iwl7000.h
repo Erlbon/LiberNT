@@ -522,7 +522,7 @@ typedef struct _IWL_DEVICE
     PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
     BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
     NDIS_SPIN_LOCK Lock;                /* protects Bss and BssCount: written by the Rx DPC, read by OIDs */
-    NDIS_SPIN_LOCK NicLock;             /* protects NicAccessCount and the MAC_ACCESS_REQ bit */
+    NDIS_SPIN_LOCK NicLock;             /* protects NicAccessCount and the MAC_ACCESS_REQ bit, IntMask and the interrupt mask register */
     ULONG NicAccessCount;               /* IwlGrabNicAccess calls not yet released */
     IWL_BSS Bss[IWL_MAX_BSS];
     ULONG BssCount;
