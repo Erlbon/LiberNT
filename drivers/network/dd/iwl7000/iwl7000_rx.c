@@ -12,6 +12,12 @@
 #define IWL_RB_STTS_OFFSET      1024
 #define IWL_RB_STTS_CLOSED_MASK 0x0FFF
 
+/* The 9000 family: 512 free descriptors of 8 bytes, 512 used ones of 4 bytes, the status block, a page for each */
+#define IWL_RX_MQ_USED_OFFSET   PAGE_SIZE
+#define IWL_RX_MQ_STTS_OFFSET   (2 * PAGE_SIZE)
+#define IWL_RX_MQ_RING_BYTES    (3 * PAGE_SIZE)
+C_ASSERT(IWL_RX_MQ_QUEUE_SIZE * sizeof(ULONGLONG) <= PAGE_SIZE);
+
 static
 UCHAR
 IwlDmaHiAddr(NDIS_PHYSICAL_ADDRESS Pa)
@@ -52,18 +58,147 @@ IwlRbBusAddress(IWL_DEVICE *Dev, ULONG Slot)
     return (ULONG)(Pa.QuadPart >> 8);
 }
 
+static
+ULONG
+IwlRxRingBytes(const IWL_DEVICE *Dev)
+{
+    return Dev->Is9000 ? IWL_RX_MQ_RING_BYTES : PAGE_SIZE;
+}
+
+static
+ULONG
+IwlRxQueueSize(const IWL_DEVICE *Dev)
+{
+    return Dev->Is9000 ? IWL_RX_MQ_QUEUE_SIZE : IWL_RX_QUEUE_SIZE;
+}
+
+/* iwl_pcie_restock_bd: a 9000 family descriptor carries the buffer's number, from 1, in the low 12 bits of the address */
+static
+VOID
+IwlRxPost(IWL_DEVICE *Dev, ULONG Buffer)
+{
+    IWL_RX *Rx = &Dev->Rx;
+
+    ASSERT(Buffer < IWL_RX_POSTED);
+
+    if (Dev->Is9000)
+    {
+        ASSERT(!Rx->Posted[Buffer]);
+        ((PULONGLONG)Rx->RingVa)[Rx->Write] = ((ULONGLONG)Rx->BuffersPa.QuadPart + Buffer * IWL_RB_SIZE) | (Buffer + 1);
+        Rx->Posted[Buffer] = TRUE;
+    }
+    else
+    {
+        ((PULONG)Rx->RingVa)[Rx->Write] = IwlRbBusAddress(Dev, Buffer);
+        Rx->SlotBuffer[Rx->Write] = (USHORT)Buffer;
+    }
+    Rx->Write = (Rx->Write + 1) & (IwlRxQueueSize(Dev) - 1);
+}
+
+/* iwl_pcie_get_rxb: the buffer behind the entry at Read, FALSE if the device names one it does not own */
+static
+BOOLEAN
+IwlRxTake(IWL_DEVICE *Dev, PULONG Buffer)
+{
+    IWL_RX *Rx = &Dev->Rx;
+    ULONG Vid;
+
+    if (!Dev->Is9000)
+    {
+        *Buffer = Rx->SlotBuffer[Rx->Read];
+        return TRUE;
+    }
+
+    Vid = ((volatile const ULONG *)((PUCHAR)Rx->RingVa + IWL_RX_MQ_USED_OFFSET))[Rx->Read] & IWL_RX_MQ_VID_MASK;
+    if (!Vid || Vid > IWL_RX_POSTED || !Rx->Posted[Vid - 1])
+    {
+        DPRINT1("IWL7000: the device returned Rx buffer %lu, which it does not own\n", Vid);
+        return FALSE;
+    }
+    *Buffer = Vid - 1;
+    Rx->Posted[*Buffer] = FALSE;
+    return TRUE;
+}
+
+/* iwl_pcie_rxq_inc_wr_ptr: the device takes the write pointer in multiples of 8 */
+static
+VOID
+IwlRxPublish(IWL_DEVICE *Dev)
+{
+    KeMemoryBarrier();
+    IwlWrite32(Dev, Dev->Is9000 ? IWL_RFH_Q0_FRBDCB_WIDX_TRG : IWL_FH_RSCSR_CHNL0_WPTR, Dev->Rx.Write & ~7);
+}
+
+static
+VOID
+IwlWritePrph64(IWL_DEVICE *Dev, ULONG Reg, ULONGLONG Value)
+{
+    IwlWritePrph(Dev, Reg, (ULONG)Value);
+    IwlWritePrph(Dev, Reg + 4, (ULONG)(Value >> 32));
+}
+
+/* iwl_pcie_rx_mq_hw_init for one queue on a PCIe (not integrated) device */
+static
+VOID
+IwlRxHwInit9000(IWL_DEVICE *Dev)
+{
+    ULONGLONG RingPa = Dev->Rx.RingPa.QuadPart;
+
+    IwlWritePrph(Dev, IWL_RFH_RXF_DMA_CFG, 0);
+    IwlWritePrph(Dev, IWL_RFH_RXF_RXQ_ACTIVE, 0);
+    IwlWritePrph64(Dev, IWL_RFH_Q0_FRBDCB_BA_LSB, RingPa);
+    IwlWritePrph64(Dev, IWL_RFH_Q0_URBDCB_BA_LSB, RingPa + IWL_RX_MQ_USED_OFFSET);
+    IwlWritePrph64(Dev, IWL_RFH_Q0_URBD_STTS_WPTR_LSB, RingPa + IWL_RX_MQ_STTS_OFFSET);
+    IwlWritePrph(Dev, IWL_RFH_Q0_FRBDCB_WIDX, 0);
+    IwlWritePrph(Dev, IWL_RFH_Q0_FRBDCB_RIDX, 0);
+    IwlWritePrph(Dev, IWL_RFH_Q0_URBDCB_WIDX, 0);
+    IwlWritePrph(Dev, IWL_RFH_RXF_DMA_CFG,
+                 IWL_RFH_DMA_EN | IWL_RFH_RXF_DMA_RB_SIZE_4K | IWL_RFH_RXF_DMA_MIN_RB_4_8 |
+                 IWL_RFH_RXF_DMA_DROP_TOO_LARGE | IWL_RFH_RXF_DMA_RBDCB_SIZE_512);
+    IwlWritePrph(Dev, IWL_RFH_GEN_CFG,
+                 IWL_RFH_GEN_CFG_RFH_DMA_SNOOP | IWL_RFH_GEN_CFG_SERVICE_DMA_SNOOP | IWL_RFH_GEN_CFG_RB_CHUNK_SIZE_128);
+    IwlWritePrph(Dev, IWL_RFH_RXF_RXQ_ACTIVE, IWL_RFH_RXQ_ACTIVE_Q0);
+}
+
+/* iwl_pcie_rx_hw_init */
+static
+NDIS_STATUS
+IwlRxHwInit7000(IWL_DEVICE *Dev)
+{
+    IWL_RX *Rx = &Dev->Rx;
+
+    if (!IwlGrabNicAccess(Dev))
+        return NDIS_STATUS_FAILURE;
+
+    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_RBDCB_WPTR, 0);
+    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ, 0);
+    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_RDPTR, 0);
+    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_WPTR, 0);
+    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_RBDCB_BASE_REG, (ULONG)(Rx->RingPa.QuadPart >> 8));
+    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_STTS_WPTR_REG, (ULONG)((Rx->RingPa.QuadPart + IWL_RB_STTS_OFFSET) >> 4));
+    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG,
+               IWL_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL |
+               IWL_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY |
+               IWL_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL |
+               IWL_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K |
+               (IWL_RX_RB_TIMEOUT << IWL_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS) |
+               (IWL_RX_QUEUE_SIZE_LOG << IWL_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS));
+    IwlReleaseNicAccess(Dev);
+    return NDIS_STATUS_SUCCESS;
+}
+
 /* iwl_pcie_rx_init: allocate the ring, program the flow handler, post the buffers */
 NDIS_STATUS
 IwlRxInit(IWL_DEVICE *Dev)
 {
     IWL_RX *Rx = &Dev->Rx;
-    PULONG Bd;
-    NDIS_PHYSICAL_ADDRESS StatusPa;
+    BOOLEAN Usable;
     ULONG i;
 
     if (!Rx->RingVa)
     {
-        NdisMAllocateSharedMemory(Dev->AdapterHandle, PAGE_SIZE, FALSE, &Rx->RingVa, &Rx->RingPa);
+        NdisMAllocateSharedMemory(Dev->AdapterHandle, IwlRxRingBytes(Dev), FALSE, &Rx->RingVa, &Rx->RingPa);
         if (!Rx->RingVa)
             return NDIS_STATUS_RESOURCES;
 
@@ -75,10 +210,17 @@ IwlRxInit(IWL_DEVICE *Dev)
             return NDIS_STATUS_RESOURCES;
         }
 
-        /* The device addresses these as (pa >> 8) and (pa >> 4), with 4 bits of high address */
-        if ((Rx->RingPa.LowPart & 0xFF) || (Rx->BuffersPa.LowPart & 0xFF) ||
-            IwlDmaHiAddr(Rx->RingPa) != Rx->RingPa.HighPart ||
-            IwlDmaHiAddr(Rx->BuffersPa) != Rx->BuffersPa.HighPart)
+        /*
+         * The 7000 family addresses these as (pa >> 8) and (pa >> 4), with 4 bits of high address; the
+         * 9000 family takes full addresses and needs the low 12 bits for the buffer number.
+         */
+        if (Dev->Is9000)
+            Usable = !(Rx->RingPa.LowPart & IWL_RX_MQ_VID_MASK) && !(Rx->BuffersPa.LowPart & IWL_RX_MQ_VID_MASK);
+        else
+            Usable = !(Rx->RingPa.LowPart & 0xFF) && !(Rx->BuffersPa.LowPart & 0xFF) &&
+                     IwlDmaHiAddr(Rx->RingPa) == Rx->RingPa.HighPart &&
+                     IwlDmaHiAddr(Rx->BuffersPa) == Rx->BuffersPa.HighPart;
+        if (!Usable)
         {
             DPRINT1("IWL7000: Rx memory not usable (ring %I64x, buffers %I64x)\n",
                     Rx->RingPa.QuadPart, Rx->BuffersPa.QuadPart);
@@ -87,44 +229,21 @@ IwlRxInit(IWL_DEVICE *Dev)
         }
     }
 
-    RtlZeroMemory(Rx->RingVa, PAGE_SIZE);
+    RtlZeroMemory(Rx->RingVa, IwlRxRingBytes(Dev));
+    RtlZeroMemory(Rx->Posted, sizeof(Rx->Posted));
     Rx->Read = 0;
     Rx->Write = 0;
-    StatusPa = Rx->RingPa;
-    StatusPa.QuadPart += IWL_RB_STTS_OFFSET;
 
-    if (!IwlGrabNicAccess(Dev))
+    if (Dev->Is9000)
+        IwlRxHwInit9000(Dev);
+    else if (IwlRxHwInit7000(Dev) != NDIS_STATUS_SUCCESS)
         return NDIS_STATUS_FAILURE;
-
-    /* iwl_pcie_rx_hw_init */
-    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
-    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_RBDCB_WPTR, 0);
-    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ, 0);
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_RDPTR, 0);
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_WPTR, 0);
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_RBDCB_BASE_REG, (ULONG)(Rx->RingPa.QuadPart >> 8));
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_STTS_WPTR_REG, (ULONG)(StatusPa.QuadPart >> 4));
-    IwlWrite32(Dev, IWL_FH_MEM_RCSR_CHNL0_CONFIG_REG,
-               IWL_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL |
-               IWL_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY |
-               IWL_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL |
-               IWL_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K |
-               (IWL_RX_RB_TIMEOUT << IWL_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS) |
-               (IWL_RX_QUEUE_SIZE_LOG << IWL_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS));
-    IwlReleaseNicAccess(Dev);
 
     WRITE_REGISTER_UCHAR((PUCHAR)(Dev->Registers + IWL_CSR_INT_COALESCING), IWL_HOST_INT_TIMEOUT_DEF);
 
-    /* iwl_pcie_rxsq_restock, then iwl_pcie_rxq_inc_wr_ptr */
-    Bd = Rx->RingVa;
     for (i = 0; i < IWL_RX_POSTED; i++)
-    {
-        Bd[i] = IwlRbBusAddress(Dev, i);
-        Rx->SlotBuffer[i] = (USHORT)i;
-    }
-    Rx->Write = IWL_RX_POSTED;
-    KeMemoryBarrier();
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_WPTR, Rx->Write & ~7);
+        IwlRxPost(Dev, i);
+    IwlRxPublish(Dev);
 
     return NDIS_STATUS_SUCCESS;
 }
@@ -137,7 +256,7 @@ IwlRxFree(IWL_DEVICE *Dev)
     if (Rx->BuffersVa)
         NdisMFreeSharedMemory(Dev->AdapterHandle, IWL_RX_POSTED * IWL_RB_SIZE, FALSE, Rx->BuffersVa, Rx->BuffersPa);
     if (Rx->RingVa)
-        NdisMFreeSharedMemory(Dev->AdapterHandle, PAGE_SIZE, FALSE, Rx->RingVa, Rx->RingPa);
+        NdisMFreeSharedMemory(Dev->AdapterHandle, IwlRxRingBytes(Dev), FALSE, Rx->RingVa, Rx->RingPa);
     RtlZeroMemory(Rx, sizeof(*Rx));
 }
 
@@ -162,7 +281,7 @@ IwlRxDispatch(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
     {
         USHORT Status = (USHORT)(Packet[8] | (Packet[9] << 8));
 
-        DPRINT1("IWL7000: ALIVE notification, status 0x%04x\n", Status);
+        DPRINT1("IWL7000: ALIVE notification, status 0x%04x, %lu bytes\n", Status, Length);
         InterlockedExchange(&Dev->AliveStatus, Status ? Status : 1);
     }
     else if (!IwlScanHandleNotification(Dev, Packet, Length))
@@ -177,16 +296,23 @@ VOID
 IwlRxHandle(IWL_DEVICE *Dev)
 {
     IWL_RX *Rx = &Dev->Rx;
-    PULONG Bd = Rx->RingVa;
-    const USHORT *Status = (const USHORT *)((PUCHAR)Rx->RingVa + IWL_RB_STTS_OFFSET);
-    ULONG Closed = (*(volatile const USHORT *)Status & IWL_RB_STTS_CLOSED_MASK) & (IWL_RX_QUEUE_SIZE - 1);
+    ULONG StatusOffset = Dev->Is9000 ? IWL_RX_MQ_STTS_OFFSET : IWL_RB_STTS_OFFSET;
+    ULONG Mask = IwlRxQueueSize(Dev) - 1;
+    ULONG Closed = (*(volatile const USHORT *)((PUCHAR)Rx->RingVa + StatusOffset) & IWL_RB_STTS_CLOSED_MASK) & Mask;
 
     KeMemoryBarrier();
     while (Rx->Read != Closed)
     {
-        ULONG Buffer = Rx->SlotBuffer[Rx->Read];
-        const UCHAR *Rb = (PUCHAR)Rx->BuffersVa + Buffer * IWL_RB_SIZE;
+        ULONG Buffer;
+        PUCHAR Rb;
         ULONG Offset = 0;
+
+        if (!IwlRxTake(Dev, &Buffer))
+        {
+            Rx->Read = (Rx->Read + 1) & Mask;
+            continue;
+        }
+        Rb = (PUCHAR)Rx->BuffersVa + Buffer * IWL_RB_SIZE;
 
         while (Offset + 8 < IWL_RB_SIZE)
         {
@@ -200,18 +326,18 @@ IwlRxHandle(IWL_DEVICE *Dev)
             if (Length < 8 || Offset + ((Length + IWL_FH_RSCSR_FRAME_ALIGN - 1) & ~(IWL_FH_RSCSR_FRAME_ALIGN - 1)) > IWL_RB_SIZE)
                 break;
 
+            /* Firmware with the wide command header may name the legacy commands by their other group */
+            if (Rb[Offset + 5] == IWL_ALWAYS_LONG_GROUP)
+                Rb[Offset + 5] = IWL_LEGACY_GROUP;
             IwlRxDispatch(Dev, Rb + Offset, Length);
             Offset += (Length + IWL_FH_RSCSR_FRAME_ALIGN - 1) & ~(IWL_FH_RSCSR_FRAME_ALIGN - 1);
         }
 
-        Bd[Rx->Write] = IwlRbBusAddress(Dev, Buffer);
-        Rx->SlotBuffer[Rx->Write] = (USHORT)Buffer;
-        Rx->Write = (Rx->Write + 1) & (IWL_RX_QUEUE_SIZE - 1);
-        Rx->Read = (Rx->Read + 1) & (IWL_RX_QUEUE_SIZE - 1);
+        IwlRxPost(Dev, Buffer);
+        Rx->Read = (Rx->Read + 1) & Mask;
     }
 
-    KeMemoryBarrier();
-    IwlWrite32(Dev, IWL_FH_RSCSR_CHNL0_WPTR, Rx->Write & ~7);
+    IwlRxPublish(Dev);
 }
 
 static

@@ -20,6 +20,7 @@
 #define IWL_NVM_HW_ADDR_WORD        0x15
 #define IWL_NVM_SW_SECTION          1
 #define IWL_NVM_RADIO_CFG_WORD      1
+#define IWL_NVM_PHY_SKU_SECTION     12
 
 static
 USHORT
@@ -107,6 +108,63 @@ IwlReadNvmSection(IWL_DEVICE *Dev, USHORT Section, PUCHAR Buffer, ULONG BufferSi
     return Status;
 }
 
+/* is_valid_ether_addr: not multicast, not all zero */
+static
+BOOLEAN
+IwlValidMacAddress(const UCHAR *Address)
+{
+    return !(Address[0] & 1) && (Address[0] | Address[1] | Address[2] | Address[3] | Address[4] | Address[5]);
+}
+
+/* iwl_flip_hw_address on a pair of MAC address registers */
+static
+VOID
+IwlReadMacRegisters(IWL_DEVICE *Dev, ULONG Reg0, ULONG Reg1)
+{
+    ULONG Addr0 = IwlRead32(Dev, Reg0);
+    ULONG Addr1 = IwlRead32(Dev, Reg1);
+
+    Dev->MacAddress[0] = (UCHAR)(Addr0 >> 24);
+    Dev->MacAddress[1] = (UCHAR)(Addr0 >> 16);
+    Dev->MacAddress[2] = (UCHAR)(Addr0 >> 8);
+    Dev->MacAddress[3] = (UCHAR)Addr0;
+    Dev->MacAddress[4] = (UCHAR)(Addr1 >> 8);
+    Dev->MacAddress[5] = (UCHAR)Addr1;
+}
+
+/*
+ * The extended NVM of the 9000 family: the MAC address is in registers, the one the board maker
+ * fused before the one in the OTP (iwl_set_hw_address_from_csr), and the PHY SKU section starts
+ * with the 32-bit radio configuration.
+ */
+static
+NDIS_STATUS
+IwlReadNvm9000(IWL_DEVICE *Dev, PUCHAR Nvm)
+{
+    ULONG Length, RadioCfg;
+    NDIS_STATUS Status;
+
+    IwlReadMacRegisters(Dev, IWL_CSR_MAC_ADDR0_STRAP, IWL_CSR_MAC_ADDR1_STRAP);
+    if (!IwlValidMacAddress(Dev->MacAddress))
+        IwlReadMacRegisters(Dev, IWL_CSR_MAC_ADDR0_OTP, IWL_CSR_MAC_ADDR1_OTP);
+    if (!IwlValidMacAddress(Dev->MacAddress))
+    {
+        DPRINT1("IWL7000: no valid MAC address in the registers\n");
+        return NDIS_STATUS_FAILURE;
+    }
+
+    Status = IwlReadNvmSection(Dev, IWL_NVM_PHY_SKU_SECTION, Nvm, IWL_NVM_SIZE_MAX, &Length);
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
+    if (Length < sizeof(ULONG))
+        return NDIS_STATUS_FAILURE;
+
+    RadioCfg = IwlGet32(Nvm);
+    Dev->NvmValidTxAnt = (RadioCfg >> 24) & 0xF;
+    Dev->NvmValidRxAnt = (RadioCfg >> 28) & 0xF;
+    return NDIS_STATUS_SUCCESS;
+}
+
 /*
  * Reads the HW section, where the base MAC address is at word 0x15 with the bytes swapped within
  * each word, and the SW section, which holds the radio configuration.
@@ -122,6 +180,13 @@ IwlReadNvm(IWL_DEVICE *Dev)
     Nvm = ExAllocatePoolWithTag(PagedPool, IWL_NVM_SIZE_MAX, IWL_TAG);
     if (!Nvm)
         return NDIS_STATUS_RESOURCES;
+
+    if (Dev->Is9000)
+    {
+        Status = IwlReadNvm9000(Dev, Nvm);
+        ExFreePoolWithTag(Nvm, IWL_TAG);
+        return Status;
+    }
 
     Status = IwlReadNvmSection(Dev, IWL_NVM_HW_SECTION, Nvm, IWL_NVM_SIZE_MAX, &Length);
     if (Status == NDIS_STATUS_SUCCESS)
@@ -141,10 +206,7 @@ IwlReadNvm(IWL_DEVICE *Dev)
             Dev->MacAddress[4] = Words[5];
             Dev->MacAddress[5] = Words[4];
 
-            /* is_valid_ether_addr: not multicast, not all zero */
-            if ((Dev->MacAddress[0] & 1) ||
-                !(Dev->MacAddress[0] | Dev->MacAddress[1] | Dev->MacAddress[2] |
-                  Dev->MacAddress[3] | Dev->MacAddress[4] | Dev->MacAddress[5]))
+            if (!IwlValidMacAddress(Dev->MacAddress))
             {
                 DPRINT1("IWL7000: no valid MAC address in the NVM\n");
                 Status = NDIS_STATUS_FAILURE;

@@ -1,0 +1,629 @@
+/*
+ * PROJECT:     LiberNT host-native tests
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:     Bring-up of an Intel Wireless-AC 9260 and a 7265D by iwl7000 against a model of the card
+ * COPYRIGHT:   Copyright 2026 LiberNT
+ */
+
+#include "drivers/network/dd/iwl7000/iwl7000.h"
+#include <hostrt.h>
+
+static ULONG ReadRegister(volatile ULONG *Register);
+static VOID WriteRegister(volatile ULONG *Register, ULONG Value);
+
+#undef READ_REGISTER_ULONG
+#undef WRITE_REGISTER_ULONG
+#undef WRITE_REGISTER_UCHAR
+#define READ_REGISTER_ULONG ReadRegister
+#define WRITE_REGISTER_ULONG WriteRegister
+#define WRITE_REGISTER_UCHAR(Register, Value) ((void)(Register), (void)(Value))
+
+#include "drivers/network/dd/iwl7000/iwl7000_fw.c"
+#include "drivers/network/dd/iwl7000/iwl7000_hw.c"
+#include "drivers/network/dd/iwl7000/iwl7000_load.c"
+#include "drivers/network/dd/iwl7000/iwl7000_tx.c"
+#include "drivers/network/dd/iwl7000/iwl7000_nvm.c"
+#include "drivers/network/dd/iwl7000/iwl7000_rx.c"
+
+#define HW_REV_9260     0x321
+#define HW_REV_7265D    0x210
+#define ARENA_SIZE      0x800000
+#define ARENA_PA        0x123403000ULL
+#define SCD_SRAM        0x8000
+#define SRAM_CPU1       0x404000
+#define SRAM_EXTENDED   0x40000
+#define SRAM_CPU2       0x800000
+
+static IWL_DEVICE Dev;
+static UCHAR Registers[0x2000];
+
+/* The card */
+static ULONG Csr[0x2000 / 4], Prph[0x100000 / 4], PrphRead, PrphWrite;
+static UCHAR Arena[ARENA_SIZE] __attribute__((aligned(4096)));
+static ULONG ArenaUsed;
+static LONG SharedBlocks;
+static BOOLEAN Silent, Alive;
+static ULONG FreeRead, UsedWrite, WrongVid, BadFreeWrites, CommandRead, ApmgWrites, MqWrites, Resets, Unowned;
+static ULONG LoadStatus[16], LoadStatusCount;
+static struct { ULONG Address, Length; UCHAR First, Last; } Chunk[16];
+static ULONG ChunkCount;
+static UCHAR Command[600];
+static ULONG CommandLength, Commands;
+static UCHAR PhySku[16];
+static ULONG ScanPackets;
+
+static PVOID FromPa(ULONGLONG Pa, ULONG Length)
+{
+    if (Pa < ARENA_PA || Pa + Length > ARENA_PA + ARENA_SIZE)
+        HostFail("the card was given the address %#lx", (unsigned long)Pa);
+    return Arena + (Pa - ARENA_PA);
+}
+
+static ULONGLONG Prph64(ULONG Reg)
+{
+    return Prph[(Reg & IWL_PRPH_MASK) / 4] | (ULONGLONG)Prph[((Reg & IWL_PRPH_MASK) + 4) / 4] << 32;
+}
+
+/* The card puts one packet in the next free buffer and closes it */
+static VOID Receive(UCHAR Cmd, UCHAR Group, USHORT Sequence, const VOID *Payload, ULONG Length)
+{
+    PUCHAR Buffer;
+
+    if (Dev.Is9000)
+    {
+        ULONGLONG Free = *(PULONGLONG)FromPa(Prph64(0xA08000) + FreeRead * 8, 8);
+        ULONG Vid = WrongVid ? WrongVid : (ULONG)(Free & 0xFFF);
+
+        HOST_CHECK_MSG(FreeRead != Csr[0x1C80 / 4], "the card has no free buffer");
+        Buffer = FromPa(Free & ~0xFFFULL, IWL_RB_SIZE);
+        *(PULONG)FromPa(Prph64(0xA08100) + UsedWrite * 4, 4) = Vid;
+        FreeRead = (FreeRead + 1) % 512;
+        UsedWrite = (UsedWrite + 1) % 512;
+        *(PUSHORT)FromPa(Prph64(0xA08200), 2) = (USHORT)UsedWrite;
+    }
+    else
+    {
+        Buffer = FromPa((ULONGLONG)*(PULONG)FromPa(((ULONGLONG)Csr[0x1BC4 / 4] << 8) + FreeRead * 4, 4) << 8, IWL_RB_SIZE);
+        FreeRead = (FreeRead + 1) % 256;
+        *(PUSHORT)FromPa((ULONGLONG)Csr[0x1BC0 / 4] << 4, 2) = (USHORT)FreeRead;
+    }
+    memset(Buffer, 0, IWL_RB_SIZE);
+    *(PULONG)Buffer = Length + 4;
+    Buffer[4] = Cmd;
+    Buffer[5] = Group;
+    *(PUSHORT)(Buffer + 6) = Sequence;
+    if (Length)
+        memcpy(Buffer + 8, Payload, Length);
+    *(PULONG)(Buffer + 64 * ((8 + Length + 63) / 64)) = IWL_FH_RSCSR_FRAME_INVALID;
+    Csr[IWL_CSR_INT / 4] |= IWL_CSR_INT_BIT_FH_RX;
+}
+
+static VOID Boot(VOID)
+{
+    static const UCHAR Status[32] = { 0xFE, 0xCA };
+
+    if (Silent)
+        return;
+    Alive = TRUE;
+    Receive(IWL_UCODE_ALIVE_NTFY, Dev.Is9000, IWL_SEQ_RX_FRAME, Status, sizeof(Status));
+}
+
+/* The firmware fetches the command behind the new write pointer and answers it */
+static VOID Execute(ULONG WritePointer)
+{
+    PUCHAR Tfd = FromPa(((ULONGLONG)Csr[0x19D0 / 4] << 8) + CommandRead * IWL_TFD_SIZE, IWL_TFD_SIZE);
+    UCHAR Response[8 + sizeof(PhySku)] = {0};
+    ULONG i, Length = 0;
+    USHORT Sequence;
+
+    if (!Alive || WritePointer == CommandRead)
+        return;
+    CommandLength = 0;
+    for (i = 0; i < Tfd[3]; i++)
+    {
+        PUCHAR Tb = Tfd + 4 + 6 * i;
+        USHORT HiAndLength = *(PUSHORT)(Tb + 4);
+
+        memcpy(Command + CommandLength, FromPa(*(PULONG)Tb | (ULONGLONG)(HiAndLength & 0xF) << 32, HiAndLength >> 4), HiAndLength >> 4);
+        CommandLength += HiAndLength >> 4;
+    }
+    CommandRead = WritePointer;
+    Commands++;
+
+    Sequence = *(PUSHORT)(Command + 2);
+    if (Command[0] == 0x88 && Command[10] == 12)
+    {
+        Response[2] = sizeof(PhySku);
+        memcpy(Response + 8, PhySku, sizeof(PhySku));
+        Length = sizeof(Response);
+    }
+    Receive(Command[0], Command[1], Sequence, Response, Length);
+}
+
+static ULONG ReadRegister(volatile ULONG *Register)
+{
+    ULONG Reg = (ULONG)((PUCHAR)Register - Registers), Value = Csr[Reg / 4];
+
+    if (Reg == IWL_HBUS_TARG_PRPH_RDAT)
+        return Prph[PrphRead / 4];
+    if (Reg == IWL_CSR_GP_CNTRL && Value & IWL_CSR_GP_CNTRL_REG_FLAG_INIT_DONE)
+        Value |= IWL_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
+    if (Reg == IWL_CSR_RESET && Value & IWL_CSR_RESET_REG_FLAG_STOP_MASTER)
+        Value |= IWL_CSR_RESET_REG_FLAG_MASTER_DISABLED;
+    return Value;
+}
+
+static VOID WriteRegister(volatile ULONG *Register, ULONG Value)
+{
+    ULONG Reg = (ULONG)((PUCHAR)Register - Registers);
+
+    if (Reg == IWL_CSR_INT)
+    {
+        Csr[Reg / 4] &= ~Value;
+        return;
+    }
+    if (Reg == IWL_HBUS_TARG_PRPH_WDAT)
+    {
+        Prph[PrphWrite / 4] = Value;
+        ApmgWrites += PrphWrite >= 0x3000 && PrphWrite <= 0x301C && !(Dev.Is9000 && PrphWrite == 0x300C);
+        MqWrites += PrphWrite >= 0x08000 && PrphWrite < 0x0A000;
+        return;
+    }
+
+    Csr[Reg / 4] = Value;
+    if (Reg == IWL_HBUS_TARG_PRPH_RADDR || Reg == IWL_HBUS_TARG_PRPH_WADDR)
+    {
+        HOST_CHECK(Value >> 24 == 3 && (Value & 0xFFFFFF) < sizeof(Prph));
+        *(Reg == IWL_HBUS_TARG_PRPH_RADDR ? &PrphRead : &PrphWrite) = Value & IWL_PRPH_MASK;
+    }
+    else if (Reg == IWL_CSR_RESET && Value & IWL_CSR_RESET_REG_FLAG_SW_RESET)
+    {
+        /* A reset takes the ownership, the clock request, the ring positions and the running firmware away */
+        Resets++;
+        Csr[IWL_CSR_RESET / 4] = 0;
+        Csr[IWL_CSR_HW_IF_CONFIG_REG / 4] = 0;
+        Csr[IWL_CSR_GP_CNTRL / 4] = 0;
+        Csr[IWL_CSR_INT / 4] = 0;
+        Csr[0x1AF0 / 4] = 0;
+        FreeRead = UsedWrite = CommandRead = 0;
+        Alive = FALSE;
+    }
+    else if (Reg == IWL_CSR_RESET && !Value && !Dev.Is9000)
+    {
+        Boot();
+    }
+    else if (Reg == 0x1C80)
+    {
+        BadFreeWrites += Value & 7 || Value >= 512;
+    }
+    else if (Reg == IWL_FH_TCSR_CHNL_TX_CONFIG_REG(IWL_FH_SRVC_CHNL) && Value & IWL_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE)
+    {
+        ULONG Control = Csr[IWL_FH_TFDIB_CTRL1_REG(IWL_FH_SRVC_CHNL) / 4], Length = Control & 0xFFFFFFF;
+        PUCHAR Data = FromPa(Csr[IWL_FH_TFDIB_CTRL0_REG(IWL_FH_SRVC_CHNL) / 4] | (ULONGLONG)(Control >> 28) << 32, Length);
+
+        Unowned += !(Csr[IWL_CSR_HW_IF_CONFIG_REG / 4] & IWL_CSR_HW_IF_CONFIG_REG_PCI_OWN_SET);
+        if (ChunkCount < RTL_NUMBER_OF(Chunk))
+        {
+            Chunk[ChunkCount].Address = Csr[IWL_FH_SRVC_CHNL_SRAM_ADDR_REG(IWL_FH_SRVC_CHNL) / 4];
+            Chunk[ChunkCount].Length = Length;
+            Chunk[ChunkCount].First = Data[0];
+            Chunk[ChunkCount].Last = Data[Length - 1];
+        }
+        ChunkCount++;
+        Csr[IWL_CSR_INT / 4] |= IWL_CSR_INT_BIT_FH_TX;
+    }
+    else if (Reg == 0x1AF0)
+    {
+        if (LoadStatusCount < RTL_NUMBER_OF(LoadStatus))
+            LoadStatus[LoadStatusCount] = Value;
+        LoadStatusCount++;
+        if (Value == 0xFFFFFFFF)
+            Boot();
+    }
+    else if (Reg == IWL_HBUS_TARG_WRPTR)
+    {
+        Execute(Value & 0xFF);
+    }
+}
+
+static VOID Interrupt(VOID)
+{
+    BOOLEAN QueueDpc;
+    ULONG Processors, Rounds;
+
+    for (Rounds = 0; Csr[IWL_CSR_INT / 4] & Csr[IWL_CSR_INT_MASK / 4]; Rounds++)
+    {
+        if (Rounds == 100)
+            HostFail("interrupt %#x stays raised", Csr[IWL_CSR_INT / 4]);
+        IwlIsr(&Dev, &QueueDpc, &Processors);
+        if (QueueDpc)
+        {
+            HostIrql = DISPATCH_LEVEL;
+            IwlInterruptDpc(&Dev, NULL, NULL, NULL);
+            HostIrql = PASSIVE_LEVEL;
+        }
+    }
+}
+
+VOID NTAPI NdisMSleep(ULONG Microseconds)
+{
+    HOST_CHECK(HostIrql == PASSIVE_LEVEL);
+    Interrupt();
+}
+
+VOID NTAPI NdisMAllocateSharedMemory(NDIS_HANDLE Adapter, ULONG Length, BOOLEAN Cached, PVOID *Va, PNDIS_PHYSICAL_ADDRESS Pa)
+{
+    if (ArenaUsed + Length > ARENA_SIZE)
+        HostFail("the arena is full");
+    *Va = Arena + ArenaUsed;
+    Pa->QuadPart = ARENA_PA + ArenaUsed;
+    ArenaUsed += (Length + 4095) & ~4095;
+    SharedBlocks++;
+}
+
+VOID NTAPI NdisMFreeSharedMemory(NDIS_HANDLE Adapter, ULONG Length, BOOLEAN Cached, PVOID Va, NDIS_PHYSICAL_ADDRESS Pa)
+{
+    HOST_CHECK((ULONGLONG)Pa.QuadPart - ARENA_PA == (ULONGLONG)((PUCHAR)Va - Arena));
+    SharedBlocks--;
+}
+
+VOID IwlCalibHandleNotification(IWL_DEVICE *Device, const UCHAR *Packet, ULONG Length) { }
+BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Device, const UCHAR *Packet, ULONG Length)
+{
+    ScanPackets += Packet[4] == 0x77 && Packet[5] == 0;
+    return TRUE;
+}
+VOID IwlPut32(PUCHAR Out, ULONG Value) { memcpy(Out, &Value, 4); }
+ULONG IwlGet32(const UCHAR *In) { ULONG Value; memcpy(&Value, In, 4); return Value; }
+
+static VOID NewCard(ULONG HwRev)
+{
+    memset(&Dev, 0, sizeof(Dev));
+    memset(Csr, 0, sizeof(Csr));
+    memset(Prph, 0, sizeof(Prph));
+    ArenaUsed = 0;
+    SharedBlocks = 0;
+    Silent = Alive = FALSE;
+    FreeRead = UsedWrite = WrongVid = BadFreeWrites = CommandRead = ApmgWrites = MqWrites = Resets = Unowned = 0;
+    LoadStatusCount = ChunkCount = Commands = ScanPackets = 0;
+    Dev.Registers = Registers;
+    NdisAllocateSpinLock(&Dev.NicLock);
+    Csr[IWL_CSR_HW_REV / 4] = HwRev;
+    Prph[(IWL_SCD_SRAM_BASE_ADDR & IWL_PRPH_MASK) / 4] = SCD_SRAM;
+    Prph[(IWL_RFH_GEN_STATUS & IWL_PRPH_MASK) / 4] = IWL_RFH_GEN_STATUS_DMA_IDLE;
+}
+
+/* A firmware file */
+static UCHAR File[0x180000];
+static ULONG FileLength;
+static IWL_FIRMWARE Fw;
+
+static VOID AddTlv(ULONG Type, ULONG Length, ULONG Word, UCHAR Fill)
+{
+    memcpy(File + FileLength, &Type, 4);
+    memcpy(File + FileLength + 4, &Length, 4);
+    memset(File + FileLength + 8, Fill, Length);
+    memcpy(File + FileLength + 8, &Word, 4);
+    FileLength += 8 + ((Length + 3) & ~3);
+}
+
+static VOID NewFile(VOID)
+{
+    static const ULONG Magic = 0x0a4c5749;
+
+    memset(File, 0, sizeof(File));
+    memcpy(File + 4, &Magic, 4);
+    FileLength = 88;
+}
+
+static VOID New9260File(ULONG PagingSize, ULONG CssLength, ULONG PagesLength)
+{
+    ULONG Page;
+
+    NewFile();
+    AddTlv(24, 4 + 0x20010, SRAM_CPU1, 0x11);
+    AddTlv(24, 4 + 0x100, SRAM_EXTENDED, 0x22);
+    AddTlv(24, 8, 0xFFFFCCCC, 0);
+    AddTlv(24, 4 + 0x80, SRAM_CPU2, 0x33);
+    AddTlv(24, 8, 0xAAAABBBB, 0);
+    AddTlv(24, 4 + CssLength, 0, 0xC5);
+    AddTlv(24, 4 + PagesLength, 0, 0);
+    for (Page = 0; Page < PagesLength / 4096; Page++)
+        memset(File + FileLength - PagesLength + Page * 4096, 0x40 + (Page & 0x3F), 4096);
+    AddTlv(27, 4, 2, 0);
+    AddTlv(32, 4, PagingSize, 0);
+}
+
+static VOID TestParser(VOID)
+{
+    New9260File(0x9000, 0x200, 0x9000);
+    HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw));
+    HOST_CHECK(Fw.Images[IwlUcodeRegular].NumSections == 7 && Fw.Images[IwlUcodeRegular].PagingMemSize == 0x9000);
+    NewFile();
+    AddTlv(25, 8, SRAM_CPU1, 0);
+    HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw) && Fw.Images[IwlUcodeInit].NumSections == 1);
+    New9260File(0x9001, 0x200, 0x9000);
+    HOST_CHECK(IwlParseFirmware(File, FileLength, &Fw));
+    New9260File(0x101000, 0x200, 0x9000);
+    HOST_CHECK(IwlParseFirmware(File, FileLength, &Fw));
+}
+
+static VOID TestIdentify(VOID)
+{
+    static const struct { ULONG HwRev; BOOLEAN Is9000; NDIS_STATUS Status; } Cards[] =
+    {
+        { HW_REV_7265D, FALSE, NDIS_STATUS_SUCCESS }, { 0x220, FALSE, NDIS_STATUS_SUCCESS },
+        { HW_REV_9260, TRUE, NDIS_STATUS_SUCCESS }, { 0x322, TRUE, NDIS_STATUS_SUCCESS },
+        { 0x320, TRUE, NDIS_STATUS_NOT_SUPPORTED }, { 0x323, TRUE, NDIS_STATUS_NOT_SUPPORTED },
+        { 0x312, FALSE, NDIS_STATUS_NOT_SUPPORTED }, { 0x332, FALSE, NDIS_STATUS_NOT_SUPPORTED },
+        { 0xFFFFFFFF, FALSE, NDIS_STATUS_NOT_SUPPORTED },
+    };
+    ULONG i;
+
+    for (i = 0; i < RTL_NUMBER_OF(Cards); i++)
+    {
+        NDIS_STATUS Status;
+
+        NewCard(Cards[i].HwRev);
+        Status = IwlIdentify(&Dev);
+        HOST_CHECK_MSG(Status == Cards[i].Status && Dev.Is9000 == Cards[i].Is9000, "HW_REV %#x: status %#x, 9000 family %u",
+                       Cards[i].HwRev, (unsigned)Status, Dev.Is9000);
+    }
+}
+
+static VOID Start9260(ULONG Paging)
+{
+    NewCard(HW_REV_9260);
+    New9260File(Paging, 0x200, Paging);
+    HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw));
+    HOST_CHECK(IwlIdentify(&Dev) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(IwlStartFirmware(&Dev, &Fw.Images[IwlUcodeRegular], 0) == NDIS_STATUS_SUCCESS);
+}
+
+static VOID TestStart9260(VOID)
+{
+    static const ULONG Expected[] = { 1, 3, 0xFFFF, 0x1FFFF, 0xFFFFFFFF };
+    static const struct { ULONG Address, Length; UCHAR Fill; } Sections[] =
+    {
+        { SRAM_CPU1, 0x20000, 0x11 }, { SRAM_CPU1 + 0x20000, 0x10, 0x11 }, { SRAM_EXTENDED, 0x100, 0x22 }, { SRAM_CPU2, 0x80, 0x33 },
+    };
+    ULONG i;
+
+    Start9260(0x9000);
+    HOST_CHECK(Dev.AliveStatus == IWL_ALIVE_STATUS_OK && Resets == 1 && !Unowned);
+    HOST_CHECK_MSG(!ApmgWrites, "%u writes to the power block this card does not have", ApmgWrites);
+    HOST_CHECK(Prph[0x300C / 4] == 0x01000000 && Prph[0x030B4 / 4] == 0x01010101 && Prph[0x05C00 / 4] == 0x01000000);
+    HOST_CHECK(!(Csr[IWL_CSR_HW_IF_CONFIG_REG / 4] & IWL_CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI));
+    HOST_CHECK(LoadStatusCount == RTL_NUMBER_OF(Expected) && !memcmp(LoadStatus, Expected, sizeof(Expected)));
+    HOST_CHECK_MSG(ChunkCount == RTL_NUMBER_OF(Sections), "%u chunks", ChunkCount);
+    for (i = 0; i < RTL_NUMBER_OF(Sections); i++)
+        HOST_CHECK_MSG(Chunk[i].Address == Sections[i].Address && Chunk[i].Length == Sections[i].Length &&
+                       Chunk[i].First == Sections[i].Fill && Chunk[i].Last == Sections[i].Fill,
+                       "chunk %u: %u bytes to %#x", i, Chunk[i].Length, Chunk[i].Address);
+    HOST_CHECK(Csr[IWL_CSR_INT_MASK / 4] == IWL_CSR_INI_SET_MASK);
+    HOST_CHECK(Prph[0x09820 / 4] == 0x87940000 && Prph[0x09800 / 4] == 0x13 && Prph[0x0980C / 4] == 0x10001);
+
+    IwlStopDevice(&Dev);
+    HOST_CHECK(!Prph[0x09820 / 4] && !Csr[IWL_CSR_INT_MASK / 4] && !ApmgWrites && Resets == 3 && !Dev.NicAccessCount);
+    HOST_CHECK(Csr[IWL_CSR_HW_IF_CONFIG_REG / 4] & IWL_CSR_HW_IF_CONFIG_REG_PCI_OWN_SET);
+    HOST_CHECK(IwlStartFirmware(&Dev, &Fw.Images[IwlUcodeRegular], 0) == NDIS_STATUS_SUCCESS);
+}
+
+static VOID TestFailedStart9260(VOID)
+{
+    NewCard(HW_REV_9260);
+    IwlIdentify(&Dev);
+    Prph[0x03440 / 4] = 0x1010;
+    HOST_CHECK(IwlStartHw9000(&Dev) == NDIS_STATUS_SUCCESS && Prph[0x03440 / 4] == 0x10);
+    Prph[0x03440 / 4] = 0x1010;
+    Prph[0x04CE0 / 4] = 0x1000;
+    HOST_CHECK(IwlStartHw9000(&Dev) == NDIS_STATUS_FAILURE && Prph[0x03440 / 4] == 0x1010);
+
+    NewCard(HW_REV_9260);
+    IwlIdentify(&Dev);
+    Silent = TRUE;
+    HOST_CHECK(IwlStartFirmware(&Dev, &Fw.Images[IwlUcodeRegular], 0) == NDIS_STATUS_FAILURE);
+    HOST_CHECK(LoadStatusCount == 5 && !Dev.NicAccessCount);
+}
+
+static VOID TestCommands(VOID)
+{
+    static const UCHAR Fused[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }, Otp[6] = { 0x00, 0x28, 0xF8, 0x01, 0x02, 0x03 };
+    static const UCHAR Data[3] = { 0xA1, 0xA2, 0xA3 };
+
+    Start9260(0x9000);
+    HOST_CHECK(IwlSendCommand(&Dev, 0x6A, Data, sizeof(Data), NULL, 0, NULL, 0, NULL) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(CommandLength == 11 && Command[0] == 0x6A && Command[1] == 1 && Command[4] == 3 && !Command[5] && !Command[7] &&
+               !memcmp(Command + 8, Data, sizeof(Data)));
+
+    PhySku[3] = 0x32;
+    Csr[IWL_CSR_MAC_ADDR0_STRAP / 4] = 0x02112233;
+    Csr[IWL_CSR_MAC_ADDR1_STRAP / 4] = 0x4455;
+    Csr[IWL_CSR_MAC_ADDR0_OTP / 4] = 0x0028F801;
+    Csr[IWL_CSR_MAC_ADDR1_OTP / 4] = 0x0203;
+    HOST_CHECK(IwlReadNvm(&Dev) == NDIS_STATUS_SUCCESS && !memcmp(Dev.MacAddress, Fused, 6));
+    HOST_CHECK(Dev.NvmValidTxAnt == 2 && Dev.NvmValidRxAnt == 3);
+    Csr[IWL_CSR_MAC_ADDR0_STRAP / 4] = Csr[IWL_CSR_MAC_ADDR1_STRAP / 4] = 0;
+    HOST_CHECK(IwlReadNvm(&Dev) == NDIS_STATUS_SUCCESS && !memcmp(Dev.MacAddress, Otp, 6));
+    Csr[IWL_CSR_MAC_ADDR0_OTP / 4] = 0xFFFFFFFF;
+    HOST_CHECK(IwlReadNvm(&Dev) == NDIS_STATUS_FAILURE);
+    HOST_CHECK(!Dev.NicAccessCount);
+}
+
+static VOID TestPaging(ULONG Pages, ULONG Blocks, ULONG InLast)
+{
+    LONG Before;
+    ULONG i, Wrong = 0;
+
+    Start9260(Pages * 4096);
+    Before = SharedBlocks;
+    ArenaUsed = ((ArenaUsed + 0x7FFF) & ~0x7FFF) + 0x2000;      /* not where a 32 KB block may start */
+    HOST_CHECK(IwlInitPaging(&Dev, &Fw.Images[IwlUcodeRegular]) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(CommandLength == 8 + 144 && Command[0] == 0x4F && Command[1] == 1);
+    HOST_CHECK(IwlGet32(Command + 8) == (0x300 | InLast) && IwlGet32(Command + 12) == 15 && IwlGet32(Command + 16) == Blocks);
+    HOST_CHECK(*(PUCHAR)FromPa((ULONGLONG)IwlGet32(Command + 20) << 12, 4096) == 0xC5);
+    for (i = 0; i < Pages; i++)
+    {
+        ULONGLONG Block = (ULONGLONG)IwlGet32(Command + 24 + 4 * (i / 8)) << 12;
+        PUCHAR Page = FromPa(Block + i % 8 * 4096, 4096);
+
+        Wrong += Block & 0x7FFF || Page[0] != 0x40 + (i & 0x3F) || Page[4095] != 0x40 + (i & 0x3F);
+    }
+    HOST_CHECK_MSG(!Wrong, "%u of %u pages are not where the command says", Wrong, Pages);
+    for (i = Blocks; i < 32; i++)
+        Wrong += IwlGet32(Command + 24 + 4 * i) != 0;
+    HOST_CHECK(!Wrong && SharedBlocks == Before + 1);
+    IwlPagingFree(&Dev);
+    HOST_CHECK(SharedBlocks == Before && !Dev.Paging.Va);
+}
+
+static VOID TestBadPaging(VOID)
+{
+    ULONG Case;
+
+    Start9260(0x9000);
+    for (Case = 0; Case < 3; Case++)
+    {
+        LONG Before = SharedBlocks;
+        ULONG Sent = Commands;
+
+        New9260File(0x9000, Case == 0 ? 0x1001 : 0x200, Case == 1 ? 0x8000 : 0x9000);
+        HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw));
+        if (Case == 2)
+            Fw.Images[IwlUcodeRegular].NumSections--;
+        HOST_CHECK(IwlInitPaging(&Dev, &Fw.Images[IwlUcodeRegular]) == NDIS_STATUS_FAILURE);
+        HOST_CHECK(SharedBlocks == Before && Commands == Sent);
+    }
+}
+
+/* The shipped file: every section reaches the address the file gives, in order, and the paged part ends up in host memory */
+static VOID TestShippedFile(VOID)
+{
+    FILE *Input = fopen(SOURCE_ROOT "/drivers/network/dd/iwl7000/fw/iwlwifi-9260-th-b0-jf-b0-46.ucode", "rb");
+    ULONG Type, i, Offset;
+
+    if (!Input)
+        HostFail("the 9260 firmware file is missing");
+    FileLength = (ULONG)fread(File, 1, sizeof(File), Input);
+    fclose(Input);
+    HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw) && Fw.UcodeVersion == 46 && Fw.PhyConfig == 0x00330018);
+    HOST_CHECK(Fw.DefaultCalib[IwlUcodeInit].FlowTrigger && Fw.DefaultCalib[IwlUcodeRegular].FlowTrigger);
+
+    for (Type = 0; Type < IwlUcodeTypeMax; Type++)
+    {
+        const IWL_FW_IMAGE *Image = &Fw.Images[Type];
+        ULONG Loaded = 0, Wrong = 0, Separators = 0;
+
+        NewCard(HW_REV_9260);
+        HOST_CHECK(IwlIdentify(&Dev) == NDIS_STATUS_SUCCESS && Image->DualCpu);
+        HOST_CHECK(IwlStartFirmware(&Dev, Image, Fw.PhyConfig) == NDIS_STATUS_SUCCESS);
+        for (i = 0; i < Image->NumSections && Image->Sections[i].Offset != IWL_PAGING_SEPARATOR_SECTION; i++)
+        {
+            const IWL_FW_SECTION *Section = &Image->Sections[i];
+
+            if (Section->Offset == IWL_CPU1_CPU2_SEPARATOR_SECTION)
+            {
+                Separators++;
+                continue;
+            }
+            for (Offset = 0; Offset < Section->Length && Loaded < RTL_NUMBER_OF(Chunk); Offset += 0x20000, Loaded++)
+            {
+                ULONG Length = min(Section->Length - Offset, 0x20000);
+
+                Wrong += Chunk[Loaded].Address != Section->Offset + Offset || Chunk[Loaded].Length != Length ||
+                         Chunk[Loaded].First != Section->Data[Offset] || Chunk[Loaded].Last != Section->Data[Offset + Length - 1];
+            }
+        }
+        HOST_CHECK_MSG(Loaded == ChunkCount && Loaded == 10 && !Wrong, "image %u: %u chunks, %u expected, %u wrong",
+                       Type, ChunkCount, Loaded, Wrong);
+        /* The file puts the separator of the INIT image into the REGULAR one, so all nine INIT sections count as CPU 1's, as in Linux */
+        HOST_CHECK(Separators == (Type == IwlUcodeRegular) && LoadStatusCount == i - Separators + 2);
+        HOST_CHECK(LoadStatus[Type == IwlUcodeRegular ? 3 : 8] == (Type == IwlUcodeRegular ? 0xF : 0x1FF));
+        HOST_CHECK(LoadStatus[LoadStatusCount - 1] == 0xFFFFFFFF);
+
+        if (Type == IwlUcodeRegular)
+        {
+            const IWL_FW_SECTION *Pages = &Image->Sections[i + 2];
+
+            HOST_CHECK(Image->PagingMemSize == 59 * 4096 && Pages->Length == Image->PagingMemSize);
+            HOST_CHECK(IwlInitPaging(&Dev, Image) == NDIS_STATUS_SUCCESS);
+            HOST_CHECK(IwlGet32(Command + 8) == 0x303 && IwlGet32(Command + 16) == 8);
+            for (i = 0; i < 59; i++)
+                Wrong += memcmp(FromPa(((ULONGLONG)IwlGet32(Command + 24 + 4 * (i / 8)) << 12) + i % 8 * 4096, 4096), Pages->Data + i * 4096, 4096) != 0;
+            HOST_CHECK(!Wrong);
+            IwlPagingFree(&Dev);
+        }
+    }
+}
+
+static VOID TestReceive(VOID)
+{
+    ULONG i;
+
+    Start9260(0x9000);
+    for (i = 0; i < 1500; i++)
+    {
+        Receive(0x77, i & 1, IWL_SEQ_RX_FRAME, NULL, 0);
+        if (i % 40 == 39)
+            Interrupt();
+    }
+    Interrupt();
+    HOST_CHECK_MSG(ScanPackets == 1500, "%u of 1500 packets arrived", ScanPackets);
+    HOST_CHECK_MSG(!BadFreeWrites, "%u write pointers the card does not take", BadFreeWrites);
+
+    /* Buffer numbers the driver never gave out */
+    for (i = 0; i < 2; i++)
+    {
+        WrongVid = i ? 0xFFF : IWL_RX_POSTED + 1;
+        Receive(0x77, 0, IWL_SEQ_RX_FRAME, NULL, 0);
+        Interrupt();
+    }
+    WrongVid = 0;
+    HOST_CHECK(ScanPackets == 1500);
+    Receive(0x77, 0, IWL_SEQ_RX_FRAME, NULL, 0);
+    Interrupt();
+    HOST_CHECK(ScanPackets == 1501);
+}
+
+static VOID Test7265(VOID)
+{
+    static const UCHAR Data[3] = { 0xA1, 0xA2, 0xA3 };
+    ULONG i;
+
+    NewCard(HW_REV_7265D);
+    NewFile();
+    AddTlv(19, 4 + 0x100, 0, 0x11);
+    HOST_CHECK(!IwlParseFirmware(File, FileLength, &Fw));
+    HOST_CHECK(IwlIdentify(&Dev) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(IwlStartFirmware(&Dev, &Fw.Images[IwlUcodeRegular], 0) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(Dev.AliveStatus == IWL_ALIVE_STATUS_OK && !Resets && ApmgWrites && !MqWrites && !LoadStatusCount);
+    HOST_CHECK(Csr[IWL_CSR_HW_IF_CONFIG_REG / 4] & IWL_CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI);
+    HOST_CHECK(IwlSendCommand(&Dev, 0x6A, Data, sizeof(Data), NULL, 0, NULL, 0, NULL) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(CommandLength == 7 && Command[0] == 0x6A && !Command[1] && !memcmp(Command + 4, Data, sizeof(Data)));
+    for (i = 0; i < 600; i++)
+    {
+        Receive(0x77, 0, IWL_SEQ_RX_FRAME, NULL, 0);
+        if (i % 40 == 39)
+            Interrupt();
+    }
+    HOST_CHECK(ScanPackets == 600);
+    IwlStopDevice(&Dev);
+    HOST_CHECK(Resets == 1 && !Csr[IWL_CSR_INT_MASK / 4] && Prph[0x3008 / 4] == 0x200);
+}
+
+int main(void)
+{
+    TestParser();
+    TestIdentify();
+    TestStart9260();
+    TestFailedStart9260();
+    TestCommands();
+    TestPaging(1, 1, 1);
+    TestPaging(9, 2, 1);
+    TestPaging(256, 32, 8);
+    TestBadPaging();
+    TestShippedFile();
+    TestReceive();
+    Test7265();
+    return HOST_CHECK_DONE();
+}

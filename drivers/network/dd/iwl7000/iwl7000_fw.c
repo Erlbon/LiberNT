@@ -18,6 +18,8 @@
 #define IWL_UCODE_TLV_PHY_SKU       23
 #define IWL_UCODE_TLV_API_CHANGES_SET       29
 #define IWL_UCODE_TLV_ENABLED_CAPABILITIES  30
+#define IWL_UCODE_TLV_SECURE_SEC_RT     24
+#define IWL_UCODE_TLV_SECURE_SEC_INIT   25
 #define IWL_UCODE_TLV_NUM_OF_CPU    27
 #define IWL_UCODE_TLV_PAGING        32
 
@@ -125,11 +127,13 @@ IwlParseFirmware(
                 break;
 
             case IWL_UCODE_TLV_SEC_RT:
+            case IWL_UCODE_TLV_SECURE_SEC_RT:
                 if (IwlStoreSection(&Fw->Images[IwlUcodeRegular], Data, TlvLength))
                     return -1;
                 break;
 
             case IWL_UCODE_TLV_SEC_INIT:
+            case IWL_UCODE_TLV_SECURE_SEC_INIT:
                 if (IwlStoreSection(&Fw->Images[IwlUcodeInit], Data, TlvLength))
                     return -1;
                 break;
@@ -151,7 +155,8 @@ IwlParseFirmware(
                 break;
 
             case IWL_UCODE_TLV_PAGING:
-                if (TlvLength != 4)
+                if (TlvLength != 4 || IwlLe32(Data) % IWL_FW_PAGING_SIZE ||
+                    IwlLe32(Data) > IWL_FW_PAGING_MAX_BLOCKS * IWL_FW_PAGING_BLOCK_SIZE)
                     return -1;
                 Fw->Images[IwlUcodeRegular].PagingMemSize = IwlLe32(Data);
                 break;
