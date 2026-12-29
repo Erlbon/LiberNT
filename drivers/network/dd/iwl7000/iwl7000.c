@@ -1,20 +1,22 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Driver entry and PCIe probe (milestone 1: map BAR0, read the hardware revision)
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"
 
-#define IWL_FIRMWARE_PATH       L"\\SystemRoot\\system32\\drivers\\intel\\iwlwifi-7265D-29.ucode"
+#define IWL_FIRMWARE_PATH_7265D L"\\SystemRoot\\system32\\drivers\\intel\\iwlwifi-7265D-29.ucode"
+#define IWL_FIRMWARE_PATH_9260  L"\\SystemRoot\\system32\\drivers\\intel\\iwlwifi-9260-th-b0-jf-b0-46.ucode"
 #define IWL_FIRMWARE_MAX_SIZE   (4 * 1024 * 1024)
 
 static NDIS_HANDLE IwlMiniportDriverHandle;
 
 static
 NTSTATUS
-IwlReadFirmwareFile(_Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
+IwlReadFirmwareFile(_In_ PCWSTR FileName, _Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
 {
     FILE_STANDARD_INFORMATION FileInfo;
     OBJECT_ATTRIBUTES Attributes;
@@ -24,14 +26,14 @@ IwlReadFirmwareFile(_Outptr_ PUCHAR *Buffer, _Out_ PULONG Length)
     NTSTATUS Status;
 
     *Buffer = NULL;
-    RtlInitUnicodeString(&Path, IWL_FIRMWARE_PATH);
+    RtlInitUnicodeString(&Path, FileName);
     InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     Status = ZwCreateFile(&Handle, GENERIC_READ | SYNCHRONIZE, &Attributes, &IoStatus, NULL,
                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("IWL7000: firmware %ws unavailable 0x%08lx\n", IWL_FIRMWARE_PATH, Status);
+        DPRINT1("IWL7000: firmware %ws unavailable 0x%08lx\n", FileName, Status);
         return Status;
     }
 
@@ -80,7 +82,7 @@ IwlRunInit(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     InterlockedExchange(&Dev->InitComplete, 0);
 
     Status = IwlStep("INIT image", IwlStartFirmware(Dev, &Fw->Images[IwlUcodeInit], Fw->PhyConfig));
-    if (Status == NDIS_STATUS_SUCCESS)
+    if (Status == NDIS_STATUS_SUCCESS && !Dev->Is9000)
         Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("NVM", IwlReadNvm(Dev));
@@ -101,7 +103,10 @@ IwlRunInit(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     return Status;
 }
 
-/* iwl_mvm_load_rt_fw and the first commands of iwl_mvm_up, up to DQA */
+/*
+ * iwl_mvm_load_rt_fw, the commands of iwl_mvm_up and those of adding the station interface.
+ * TODO: Smart Fifo, LTR and the cTDP power budget, which Linux also sets up for the 9260
+ */
 static
 NDIS_STATUS
 IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
@@ -109,6 +114,8 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     NDIS_STATUS Status;
 
     Status = IwlStep("REGULAR image", IwlStartFirmware(Dev, &Fw->Images[IwlUcodeRegular], Fw->PhyConfig));
+    if (Status == NDIS_STATUS_SUCCESS && Dev->Is9000)
+        Status = IwlStep("firmware paging", IwlInitPaging(Dev, &Fw->Images[IwlUcodeRegular]));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("TX antenna", IwlSendTxAntConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
@@ -117,14 +124,20 @@ IwlRunRegular(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
         Status = IwlStep("PHY config (REGULAR)", IwlSendPhyConfig(Dev, Fw, IwlUcodeRegular));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("BT config", IwlSendBtConfig(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS && IWL_FW_HAS_BIT(Fw->Capa, IWL_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT))
+        Status = IwlStep("SoC latency", IwlSendSocLatency(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("DQA enable", IwlSendDqaEnable(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("aux station", IwlAddAuxSta(Dev, Fw));
+    if (Status == NDIS_STATUS_SUCCESS && Dev->Is9000)
+        Status = IwlStep("temperature thresholds", IwlSendTempThresholds(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("device power", IwlSendDevicePower(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("regulatory (MCC)", IwlInitMcc(Dev));
+    if (Status == NDIS_STATUS_SUCCESS && IWL_FW_HAS_BIT(Fw->Capa, IWL_UCODE_TLV_CAPA_UMAC_SCAN))
+        Status = IwlStep("scan configuration", IwlSendScanConfig(Dev, Fw));
     if (Status == NDIS_STATUS_SUCCESS)
         Status = IwlStep("MAC context", IwlAddMacContext(Dev));
     if (Status == NDIS_STATUS_SUCCESS)
@@ -147,6 +160,7 @@ IwlReleaseDevice(IWL_DEVICE *Dev)
     IwlPhyDbFree(Dev);
     IwlRxFree(Dev);
     IwlTxFree(Dev);
+    IwlPagingFree(Dev);
     if (Dev->Fw)
         ExFreePoolWithTag(Dev->Fw, IWL_TAG);
     if (Dev->FwRaw)
@@ -207,7 +221,7 @@ IwlBringUp(IWL_DEVICE *Dev)
     NDIS_STATUS Status, InitStatus;
     ULONG Length;
 
-    if (!NT_SUCCESS(IwlReadFirmwareFile(&Dev->FwRaw, &Length)))
+    if (!NT_SUCCESS(IwlReadFirmwareFile(Dev->Is9000 ? IWL_FIRMWARE_PATH_9260 : IWL_FIRMWARE_PATH_7265D, &Dev->FwRaw, &Length)))
         return NDIS_STATUS_FAILURE;
 
     Dev->Fw = ExAllocatePoolWithTag(PagedPool, sizeof(*Dev->Fw), IWL_TAG);
@@ -336,10 +350,13 @@ IwlMiniportInitializeEx(
     }
 
     Dev->Registers = Registers;
-    Dev->HwRev = READ_REGISTER_ULONG((PULONG)((PUCHAR)Registers + IWL_CSR_HW_REV));
-    DPRINT1("IWL7000: HW_REV 0x%08lx, type 0x%03lx, step %lu\n",
-            Dev->HwRev, IWL_CSR_HW_REV_TYPE(Dev->HwRev), IWL_CSR_HW_REV_STEP(Dev->HwRev));
-    Dev->StayLoaded = IwlReadEnableAdapter(Dev);
+    if (IwlIdentify(Dev) != NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("IWL7000: this card is not supported\n");
+        goto Fail;
+    }
+    /* TODO: connecting and the data path are not ported to the 9260, so it only gets the probe boot */
+    Dev->StayLoaded = !Dev->Is9000 && IwlReadEnableAdapter(Dev);
     Status = IwlBringUp(Dev);
     if (Dev->StayLoaded && Status == NDIS_STATUS_SUCCESS)
     {

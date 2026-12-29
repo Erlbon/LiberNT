@@ -1,12 +1,13 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Host command queue setup, ported from iwl_pcie_tx_alloc, iwl_pcie_tx_init,
  *              iwl_pcie_tx_start and iwl_trans_pcie_txq_enable in the Linux pcie/tx.c.
  *              Queue 0 is the command queue; the BSS queue 4 carries every frame to the AP
  *              (management frames and EAPOL, from iwl_trans_pcie_tx and mvm/tx.c). Aggregation, QoS
  *              and encryption by the firmware come with M6.
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"
@@ -110,7 +111,8 @@ IwlTxStart(IWL_DEVICE *Dev)
     IwlReleaseNicAccess(Dev);
 
     /* Enable L1-Active (family below 8000) */
-    IwlClearBitsPrph(Dev, IWL_APMG_PCIDEV_STT_REG, IWL_APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
+    if (!Dev->Is9000)
+        IwlClearBitsPrph(Dev, IWL_APMG_PCIDEV_STT_REG, IWL_APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -157,8 +159,9 @@ IwlTfdAddTb(PUCHAR Tfd, ULONG Index, ULONGLONG Address, ULONG Length)
 }
 
 /*
- * iwl_pcie_enqueue_hcmd followed by the wait (a command in a group gets the wide header, as
- * Linux does with wide_cmd_header set). Header, Data and
+ * iwl_pcie_enqueue_hcmd followed by the wait. A command in a group gets the wide header; the 9000
+ * family gets every command that way, the legacy ones in the group ALWAYS_LONG, as
+ * iwl_trans_send_cmd does with wide_cmd_header set. Header, Data and
  * Data2 are joined in one staging buffer: the first IWL_FIRST_TB_SIZE bytes are copied to a
  * buffer of their own (TB 0), the rest of the staging buffer is TB 1. One command at a time;
  * the caller must not touch registers while it waits, because the NIC is held awake by
@@ -178,7 +181,7 @@ IwlSendCommand(
 {
     IWL_TX *Tx = &Dev->Tx;
     ULONG Slot = Tx->WritePtr & (IWL_CMD_SLOTS - 1);
-    UCHAR Group = (UCHAR)(CmdId >> 8);
+    UCHAR Group = Dev->Is9000 && !(CmdId & 0xFF00) ? IWL_ALWAYS_LONG_GROUP : (UCHAR)(CmdId >> 8);
     ULONG HeaderSize = Group ? 8 : 4;
     ULONG CopySize = HeaderSize + Length + Length2;
     ULONG FirstSize = CopySize < IWL_FIRST_TB_SIZE ? CopySize : IWL_FIRST_TB_SIZE;
@@ -219,7 +222,7 @@ IwlSendCommand(
     if (CopySize > FirstSize)
         IwlTfdAddTb(Tfd, 1, BasePa + IWL_TX_CMD_OFFSET + FirstSize, CopySize - FirstSize);
 
-    Tx->CmdId = CmdId & 0xFFFF;
+    Tx->CmdId = IWL_WIDE_ID(Group == IWL_ALWAYS_LONG_GROUP ? IWL_LEGACY_GROUP : Group, CmdId & 0xFF);
     Tx->CmdResp = Response;
     Tx->CmdRespMax = ResponseMax;
     Tx->CmdRespLen = 0;

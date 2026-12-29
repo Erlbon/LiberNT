@@ -110,6 +110,18 @@ Used Version: rogue_36.29.52.182_v1.fw (linux-firmware 8a58f81)
 License: Imagination Technologies binary redistribution license (drivers/directx/powervr/fw/LICENSE.powervr)
 URL: https://gitlab.freedesktop.org/imagination/linux-firmware
 
+Title: Linux iwlwifi (parts of the Intel Wi-Fi driver)
+Path: drivers/network/dd/iwl7000
+License: BSD-3-Clause (drivers/network/dd/iwl7000/COPYING.iwlwifi)
+URL: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/intel/iwlwifi
+Modifications: ported to NDIS; only files Linux offers under GPL-2.0 OR BSD-3-Clause
+
+Title: Intel Wireless 7265D and Wireless-AC 9260 firmware
+Path: drivers/network/dd/iwl7000/fw
+Used Version: iwlwifi-7265D-29.ucode, iwlwifi-9260-th-b0-jf-b0-46.ucode (linux-firmware)
+License: Intel binary redistribution license (drivers/network/dd/iwl7000/fw/LICENCE.iwlwifi_firmware.txt)
+URL: https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git
+
 Title: Ralink RT2870 firmware
 Path: drivers/network/dd/rt2800usb/fw
 Used Version: rt2870.bin (linux-firmware 20260319)

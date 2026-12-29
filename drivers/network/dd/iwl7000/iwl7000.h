@@ -1,10 +1,11 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Device context, register definitions and internal interfaces.
  *              Register values are from the Linux iwlwifi headers iwl-csr.h,
  *              iwl-prph.h and iwl-fh.h.
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #pragma once
@@ -30,6 +31,7 @@
 #define IWL_CSR_HW_REV              0x028
 #define IWL_CSR_UCODE_DRV_GP1_CLR   0x05c
 #define IWL_CSR_GIO_REG             0x03c
+#define IWL_CSR_HW_RF_ID            0x09c
 #define IWL_CSR_MAC_SHADOW_REG_CTRL 0x0A8
 #define IWL_CSR_GIO_CHICKEN_BITS    0x100
 #define IWL_CSR_DBG_HPET_MEM_REG    0x240
@@ -38,6 +40,19 @@
 
 #define IWL_CSR_HW_REV_TYPE(Rev)    (((Rev) & 0x000FFF0) >> 4)
 #define IWL_CSR_HW_REV_STEP(Rev)    ((Rev) & 0xF)
+#define IWL_CSR_HW_RFID_TYPE(RfId)  (((RfId) & 0x0FFF000) >> 12)
+
+/* MAC types (iwl-config.h, IWL_CFG_MAC_TYPE_*): the 9000 family starts at PU, the 9260 is TH */
+#define IWL_MAC_TYPE_PU             0x31
+#define IWL_MAC_TYPE_TH             0x32
+#define IWL_SILICON_B_STEP          1
+#define IWL_SILICON_C_STEP          2
+
+/* The MAC address registers of the 9000 family (mac_addr_from_csr in cfg/9000.c, iwl-csr.h) */
+#define IWL_CSR_MAC_ADDR0_OTP       0x380
+#define IWL_CSR_MAC_ADDR1_OTP       0x384
+#define IWL_CSR_MAC_ADDR0_STRAP     0x388
+#define IWL_CSR_MAC_ADDR1_STRAP     0x38c
 
 #define IWL_CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH  0x0000000F
 #define IWL_CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI       0x00000200
@@ -121,6 +136,21 @@
 #define IWL_LMPM_CHICK              0xA01FF8
 #define IWL_LMPM_CHICK_EXTENDED_ADDR_SPACE  0x00000001
 
+/* Firmware start and power of the 8000 family and later (iwl-prph.h) */
+#define IWL_RELEASE_CPU_RESET       0x300C
+#define IWL_RELEASE_CPU_RESET_BIT   0x01000000
+#define IWL_WFPM_GP2                0xA030B4
+#define IWL_SB_CPU_1_STATUS         0xA01E30
+#define IWL_SB_CPU_2_STATUS         0xA01E34
+#define IWL_UREG_CHICK              0xA05C00
+#define IWL_UREG_CHICK_MSI_ENABLE   0x01000000
+#define IWL_UREG_UMAC_CURRENT_PC    0xA05C18
+#define IWL_UREG_LMAC1_CURRENT_PC   0xA05C1C
+#define IWL_HPM_DEBUG               0xA03440
+#define IWL_HPM_DEBUG_PERSISTENCE   0x00001000
+#define IWL_PREG_PRPH_WPROT_9000    0xA04CE0
+#define IWL_PREG_WFPM_ACCESS        0x00001000
+
 /* Firmware SRAM extended range (pcie/trans.c) */
 #define IWL_FW_MEM_EXTENDED_START   0x40000
 #define IWL_FW_MEM_EXTENDED_END     0x57FFF
@@ -172,6 +202,37 @@
 #define IWL_HOST_INT_TIMEOUT_DEF    0x40
 #define IWL_CSR_FH_INT_RX_MASK      0x40030000
 
+/* Section load status, a direct register (iwl-prph.h) */
+#define IWL_FH_UCODE_LOAD_STATUS    0x1AF0
+
+/*
+ * Multi-queue Rx of the 9000 family (iwl-fh.h), of which queue 0 is used: a ring of free buffers
+ * the driver fills and a ring of used buffers the device fills.
+ */
+#define IWL_RFH_Q0_FRBDCB_BA_LSB        0xA08000
+#define IWL_RFH_Q0_FRBDCB_WIDX          0xA08080
+#define IWL_RFH_Q0_FRBDCB_RIDX          0xA080C0
+#define IWL_RFH_Q0_URBDCB_BA_LSB        0xA08100
+#define IWL_RFH_Q0_URBDCB_WIDX          0xA08180
+#define IWL_RFH_Q0_URBD_STTS_WPTR_LSB   0xA08200
+#define IWL_RFH_Q0_FRBDCB_WIDX_TRG      0x1C80
+#define IWL_RFH_GEN_CFG                 0xA09800
+#define IWL_RFH_GEN_CFG_SERVICE_DMA_SNOOP   0x00000001
+#define IWL_RFH_GEN_CFG_RFH_DMA_SNOOP       0x00000002
+#define IWL_RFH_GEN_CFG_RB_CHUNK_SIZE_128   0x00000010
+#define IWL_RFH_GEN_STATUS              0xA09808
+#define IWL_RFH_GEN_STATUS_DMA_IDLE     0x80000000
+#define IWL_RFH_RXF_RXQ_ACTIVE          0xA0980C
+#define IWL_RFH_RXQ_ACTIVE_Q0           0x00010001
+#define IWL_RFH_RXF_DMA_CFG             0xA09820
+#define IWL_RFH_DMA_EN                  0x80000000
+#define IWL_RFH_RXF_DMA_RB_SIZE_4K      0x00040000
+#define IWL_RFH_RXF_DMA_RBDCB_SIZE_512  0x00900000
+#define IWL_RFH_RXF_DMA_MIN_RB_4_8      0x03000000
+#define IWL_RFH_RXF_DMA_DROP_TOO_LARGE  0x04000000
+#define IWL_RX_MQ_QUEUE_SIZE            512
+#define IWL_RX_MQ_VID_MASK              0x0FFF
+
 /* Rx buffers: 4 KB each, as FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K */
 #define IWL_RB_SIZE                 4096
 #define IWL_RX_POSTED               64
@@ -221,6 +282,8 @@
 #define IWL_AUX_STA_ID              0          /* the first free station id, which is what Linux picks on a fresh firmware */
 #define IWL_AP_STA_ID               1           /* the AP, next after the aux station */
 #define IWL_NVM_NUM_CHANNELS        39         /* iwl_nvm_channels: 14 at 2.4 GHz, 25 at 5 GHz */
+#define IWL_NVM_NUM_CHANNELS_EXT    51         /* iwl_ext_nvm_channels, the 9000 family: 14 at 2.4 GHz, 37 at 5 GHz */
+#define IWL_NVM_CHANNELS(Dev)       ((Dev)->Is9000 ? IWL_NVM_NUM_CHANNELS_EXT : IWL_NVM_NUM_CHANNELS)
 #define IWL_CMD_QUEUE               0
 #define IWL_CMD_FIFO                7
 #define IWL_AUX_QUEUE               1           /* IWL_MVM_DQA_AUX_QUEUE, on the multicast FIFO */
@@ -278,6 +341,8 @@
 #define IWL_TX_AREA_SIZE            (IWL_TX_BSS_SLOT_OFFSET + IWL_TX_SLOTS * IWL_TX_SLOT_SIZE)
 
 #define IWL_WIDE_ID(Group, Opcode)  (((Group) << 8) | (Opcode))
+#define IWL_LEGACY_GROUP            0
+#define IWL_ALWAYS_LONG_GROUP       1           /* the legacy commands again, with the wide header */
 #define IWL_CMD_TIMEOUT_MS          2000
 #define IWL_SEQ_RX_FRAME            0x8000      /* set by the firmware on notifications */
 #define IWL_QUEUE_TO_SEQ(Q)         (((Q) & 0x1F) << 8)
@@ -305,14 +370,23 @@
 
 typedef struct _IWL_RX
 {
-    PVOID RingVa;                       /* RBD ring (1 KB) then the status block at +1 KB */
+    PVOID RingVa;                       /* 7000 family: RBD ring (1 KB) then the status block at +1 KB; 9000 family: see iwl7000_rx.c */
     NDIS_PHYSICAL_ADDRESS RingPa;
     PVOID BuffersVa;                    /* IWL_RX_POSTED buffers of IWL_RB_SIZE */
     NDIS_PHYSICAL_ADDRESS BuffersPa;
     USHORT SlotBuffer[IWL_RX_QUEUE_SIZE];
+    BOOLEAN Posted[IWL_RX_POSTED];      /* 9000 family: the device owns the buffer */
     ULONG Read;
     ULONG Write;
 } IWL_RX;
+
+/* The part of the REGULAR image that a 9000 family firmware pages in from host memory while it runs */
+typedef struct _IWL_PAGING
+{
+    PVOID Va;
+    NDIS_PHYSICAL_ADDRESS Pa;
+    ULONG Length;
+} IWL_PAGING;
 
 typedef struct _IWL_TX
 {
@@ -446,11 +520,12 @@ typedef struct _IWL_DEVICE
     volatile UCHAR *Registers;
     ULONG RegistersLength;
     ULONG HwRev;
+    BOOLEAN Is9000;                     /* Wireless-AC 9260: 9000 family, else the 7000 family */
     IWL_FIRMWARE *Fw;                   /* the parsed firmware file, valid while FwRaw is */
     PUCHAR FwRaw;                       /* the firmware file contents: the parsed sections point into it */
     BOOLEAN StayLoaded;                 /* registry EnableAdapter = 1: keep the card running after init */
     NDIS_SPIN_LOCK Lock;                /* protects Bss and BssCount: written by the Rx DPC, read by OIDs */
-    NDIS_SPIN_LOCK NicLock;             /* protects NicAccessCount and the MAC_ACCESS_REQ bit */
+    NDIS_SPIN_LOCK NicLock;             /* protects NicAccessCount and the MAC_ACCESS_REQ bit, IntMask and the interrupt mask register */
     ULONG NicAccessCount;               /* IwlGrabNicAccess calls not yet released */
     IWL_BSS Bss[IWL_MAX_BSS];
     ULONG BssCount;
@@ -469,11 +544,13 @@ typedef struct _IWL_DEVICE
     volatile LONG AliveStatus;          /* 0 = none yet, else the status word of the ALIVE notification */
     IWL_RX Rx;
     IWL_TX Tx;
+    IWL_PAGING Paging;
     UCHAR MacAddress[6];
     ULONG NvmValidTxAnt;                /* from the NVM radio configuration, 0 = not read */
     ULONG NvmValidRxAnt;
     USHORT Mcc;                         /* country code from the firmware, two ASCII letters */
-    USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS];  /* NVM_CHANNEL_* flags in iwl_nvm_channels order */
+    BOOLEAN LarDisabled;                /* the NVM of a 9000 family card turns the firmware's regulatory code off and gives ChannelFlags itself */
+    USHORT ChannelFlags[IWL_NVM_NUM_CHANNELS_EXT];  /* NVM_CHANNEL_* flags, IWL_NVM_CHANNELS(Dev) of them in the NVM's channel order */
     volatile LONG InitComplete;         /* INIT_COMPLETE_NOTIF seen */
     UCHAR RxPhyInfo[IWL_RX_PHY_INFO_SIZE];  /* last REPLY_RX_PHY_CMD payload, valid for the next REPLY_RX_MPDU_CMD */
     volatile LONG ScanStatus;           /* 0 = running, else the status of SCAN_OFFLOAD_COMPLETE (1 = completed, 2 = aborted) */
@@ -530,6 +607,8 @@ typedef struct _IWL_DEVICE
 /* iwl7000_load.c */
 NDIS_STATUS IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig);
 VOID IwlStopDevice(IWL_DEVICE *Dev);
+NDIS_STATUS IwlInitPaging(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image);
+VOID IwlPagingFree(IWL_DEVICE *Dev);
 
 /* iwl7000_rx.c */
 NDIS_STATUS IwlRxInit(IWL_DEVICE *Dev);
@@ -545,6 +624,8 @@ NDIS_STATUS IwlSendBtConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSendTxAntConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSendPhyConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, IWL_UCODE_TYPE Image);
 NDIS_STATUS IwlSendDqaEnable(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSendSocLatency(IWL_DEVICE *Dev);
+NDIS_STATUS IwlSendTempThresholds(IWL_DEVICE *Dev);
 NDIS_STATUS IwlWaitInitComplete(IWL_DEVICE *Dev);
 NDIS_STATUS IwlPhyDbSend(IWL_DEVICE *Dev);
 VOID IwlPhyDbFree(IWL_DEVICE *Dev);
@@ -562,6 +643,7 @@ NDIS_STATUS NTAPI IwlMiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDI
 VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId);
 
 /* iwl7000_scan.c */
+NDIS_STATUS IwlSendScanConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlScan(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, const IWL_SCAN_PARAMS *Params);
 BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Dev, const UCHAR *Packet, ULONG Length);
 NDIS_STATUS IwlStartScanThread(IWL_DEVICE *Dev);
@@ -591,7 +673,7 @@ NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
 ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
 NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
 ULONG IwlLegacyRateMask(const UCHAR *Ies, ULONG Length, BOOLEAN Is5Ghz);
-ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, ULONG ValidAnt);
+ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, LONG Rssi, ULONG ValidAnt);
 ULONG IwlValidTxAnt(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 ULONG IwlLqLinkSpeed(const UCHAR *Cmd);
 VOID IwlRxCounters(const volatile LONG *RxData, PULONG Ok, PULONG Errors, PULONG NoBuffer);
@@ -637,7 +719,10 @@ VOID IwlWritePrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Value);
 VOID IwlSetBitsPrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Mask);
 VOID IwlSetBitsMaskPrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Value, ULONG Mask);
 VOID IwlClearBitsPrph(IWL_DEVICE *Dev, ULONG Reg, ULONG Mask);
+NDIS_STATUS IwlIdentify(IWL_DEVICE *Dev);
 NDIS_STATUS IwlPrepareCardHw(IWL_DEVICE *Dev);
+NDIS_STATUS IwlStartHw9000(IWL_DEVICE *Dev);
+NDIS_STATUS IwlResetCard(IWL_DEVICE *Dev);
 NDIS_STATUS IwlApmInit(IWL_DEVICE *Dev);
 VOID IwlApmStop(IWL_DEVICE *Dev);
 VOID IwlNicConfig(IWL_DEVICE *Dev, ULONG PhyConfig);

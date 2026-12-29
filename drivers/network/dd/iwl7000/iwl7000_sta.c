@@ -1,8 +1,9 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Station table commands, ported from the Linux mvm/sta.c
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"
@@ -11,6 +12,7 @@
 #define IWL_ADD_STA_SUCCESS     0x1
 #define IWL_ADD_STA_STATUS_MASK 0xFF
 #define IWL_STA_AUX_ACTIVITY    4
+#define IWL_MAC_INDEX_AUX       4
 
 /*
  * ADD_STA_CMD_API_S_VER_7 is 44 bytes; with API_STA_TYPE the firmware wants the 48-byte version 10,
@@ -20,6 +22,7 @@
 #define IWL_ADD_STA_CMD_V7_SIZE 44
 #define IWL_ADD_STA_CMD_SIZE    48
 #define IWL_ADD_STA_TID_DISABLE 2
+#define IWL_ADD_STA_MAC_ID      4
 #define IWL_ADD_STA_STA_ID      16
 #define IWL_ADD_STA_STATION_TYPE 35
 #define IWL_ADD_STA_TFD_MSK     40
@@ -53,6 +56,9 @@ IwlAddAuxSta(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
     Cmd[IWL_ADD_STA_TFD_MSK + 3] = (UCHAR)(QueueMask >> 24);
     if (HasStaType)
         Cmd[IWL_ADD_STA_STATION_TYPE] = IWL_STA_AUX_ACTIVITY;
+    /* Linux names this MAC on every card; the 7000 family has only been run with 0 here */
+    if (Dev->Is9000)
+        Cmd[IWL_ADD_STA_MAC_ID] = IWL_MAC_INDEX_AUX;
 
     NdisStatus = IwlSendCommand(Dev, IWL_ADD_STA_CMD, Cmd, Size, NULL, 0, &Status, sizeof(Status), &StatusLength);
     if (NdisStatus != NDIS_STATUS_SUCCESS)
@@ -391,125 +397,115 @@ IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key)
     return NDIS_STATUS_SUCCESS;
 }
 
-#define IWL_LQ_MAX_RETRY            16
-#define IWL_LQ_FLAG_COLOR_POS       1
-#define IWL_LQ_AGG_TIME_LIMIT       4000    /* IWL_MVM_RS_AGG_TIME_LIMIT */
-#define IWL_LQ_AGG_DISABLE_START    3       /* IWL_MVM_RS_AGG_DISABLE_START */
-#define IWL_LQ_AGG_FRAME_LIMIT      63      /* LINK_QUAL_AGG_FRAME_LIMIT_DEF */
-#define IWL_LQ_INITIAL_RATES        2       /* IWL_MVM_RS_INITIAL_LEGACY_NUM_RATES, each tried twice */
-#define IWL_LQ_INITIAL_RETRIES      2       /* IWL_MVM_RS_INITIAL_LEGACY_RETRIES */
-#define IWL_LEGACY_RATES            12
-#define IWL_LEGACY_CCK_RATES        4       /* indexes 0 to 3 are 1, 2, 5.5 and 11 Mbps; 4 to 11 are OFDM 6 to 54 */
-#define IWL_ANT_AB                  3
+#define IWL_LQ_TRIES            16          /* LQ_MAX_RETRY_NUM */
+#define IWL_LQ_AGG_TIME_LIMIT   4000        /* in the valid range of 100 to 8000 */
+#define IWL_LQ_AGG_MAX_TRIES    3
+#define IWL_LQ_NO_AGGREGATION   1
 
-static const UCHAR IwlLegacyPlcp[IWL_LEGACY_RATES] = {10, 20, 55, 110, 13, 15, 5, 7, 9, 11, 1, 3};
-static const UCHAR IwlLegacyUnits[IWL_LEGACY_RATES] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};  /* units of 500 kbit/s */
-
-/* rs_optimal_rates_24ghz_legacy and _5ghz_legacy: the best rate index from the signal strength, best first */
-typedef struct _IWL_INITIAL_RATE
+/*
+ * The legacy rates, fastest first; bit n of a rate mask is entry n. MinRssi is the input level in dBm at which
+ * IEEE 802.11 requires a receiver to work at that rate or, for 9, 5.5 and 2 Mbit/s, at the next faster rate here
+ * that has such a level.
+ */
+static const struct
 {
-    LONG Rssi;
-    UCHAR Index;
-} IWL_INITIAL_RATE;
-
-static const IWL_INITIAL_RATE IwlInitialRates24[] = {
-    {-60, 11}, {-64, 10}, {-68, 9}, {-80, 8}, {-84, 7}, {-85, 6}, {-86, 3}, {-88, 2}, {-90, 1}, {-1000, 0}
+    UCHAR Units;            /* of 500 kbit/s, as in the supported rates element */
+    UCHAR Plcp;             /* IWL_RATE_*_PLCP */
+    BOOLEAN Cck;
+    SCHAR MinRssi;
+} IwlRates[] =
+{
+    { 108,   3, FALSE, -65 },
+    {  96,   1, FALSE, -66 },
+    {  72,  11, FALSE, -70 },
+    {  48,   9, FALSE, -74 },
+    {  36,   7, FALSE, -77 },
+    {  24,   5, FALSE, -79 },
+    {  22, 110, TRUE,  -76 },
+    {  18,  15, FALSE, -79 },
+    {  12,  13, FALSE, -82 },
+    {  11,  55, TRUE,  -76 },
+    {   4,  20, TRUE,  -76 },
+    {   2,  10, TRUE,  -128 },
 };
-static const IWL_INITIAL_RATE IwlInitialRates5[] = {
-    {-60, 11}, {-64, 10}, {-72, 9}, {-80, 8}, {-84, 7}, {-85, 6}, {-87, 5}, {-1000, 4}
-};
 
-/* The legacy rates an AP lists in its supported-rates and extended-rates elements, as a bit mask over the rate indexes (5 GHz has no CCK) */
+/* The legacy rates an AP lists in its supported rates and extended supported rates elements; 5 GHz has no CCK */
 ULONG
 IwlLegacyRateMask(const UCHAR *Ies, ULONG Length, BOOLEAN Is5Ghz)
 {
-    ULONG Mask = 0, Position, i, r;
+    ULONG Mask = 0;
 
-    for (Position = 0; Position + 2 <= Length && Position + 2 + Ies[Position + 1] <= Length; Position += 2 + Ies[Position + 1])
+    while (Length >= 2 && Length - 2 >= Ies[1])
     {
-        if (Ies[Position] != 1 && Ies[Position] != 50)
-            continue;
-        for (i = 0; i < Ies[Position + 1]; i++)
-            for (r = Is5Ghz ? IWL_LEGACY_CCK_RATES : 0; r < IWL_LEGACY_RATES; r++)
-                if ((Ies[Position + 2 + i] & 0x7F) == IwlLegacyUnits[r])
-                    Mask |= 1 << r;
+        ULONG i, Rate;
+
+        for (i = 0; (Ies[0] == 1 || Ies[0] == 50) && i < Ies[1]; i++)
+        {
+            for (Rate = 0; Rate < RTL_NUMBER_OF(IwlRates); Rate++)
+            {
+                if (IwlRates[Rate].Units == (Ies[2 + i] & 0x7F) && !(Is5Ghz && IwlRates[Rate].Cck))
+                    Mask |= 1 << Rate;
+            }
+        }
+        Length -= 2 + Ies[1];
+        Ies += 2 + Ies[1];
     }
     return Mask;
 }
 
-/* The highest active rate index below Rate, or Rate itself at the bottom */
-static
-ULONG
-IwlLowerRate(ULONG Mask, ULONG Rate)
-{
-    LONG r;
-
-    for (r = (LONG)Rate - 1; r >= 0; r--)
-        if (Mask & (1 << r))
-            return r;
-    return Rate;
-}
-
 /*
- * The link quality command of rs_initialize_lq for a legacy-only station, as the firmware's retry
- * table: the start rate (rs_get_initial_rate's signal table) twice, the next lower rate twice, then
- * every lower rate once down to the lowest, which repeats; the antenna alternates per entry as
- * rs_fill_rates_for_column does for legacy rates. There is no host rate scaling: the firmware falls
- * down this table for each frame. Returns the size, or 0 when the AP lists no legacy rate we know.
- * Mask is IwlLegacyRateMask, ValidAnt the valid Tx antennas (1 = A, 2 = B).
+ * The link quality command (struct iwl_lq_cmd in fw/api/rs.h): the rate of each try of a frame. The first is the
+ * fastest rate of the AP that its signal strength allows, and the 16 tries are spread evenly over that rate and all
+ * slower ones, so that the last is the slowest. With two antennas (ValidAnt 3) they take turns. Returns the size,
+ * or 0 when Mask, from IwlLegacyRateMask, is empty.
  */
 ULONG
-IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, ULONG ValidAnt)
+IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, LONG Rssi, ULONG ValidAnt)
 {
-    const IWL_INITIAL_RATE *Table = Is5Ghz ? IwlInitialRates5 : IwlInitialRates24;
-    ULONG Count = Is5Ghz ? sizeof(IwlInitialRates5) / sizeof(*Table) : sizeof(IwlInitialRates24) / sizeof(*Table);
-    ULONG Rate = 0, Ant, Entry, i;
+    UCHAR Usable[RTL_NUMBER_OF(IwlRates)];
+    ULONG Count = 0, Rate, Try;
+
+    ASSERT(ValidAnt >= 1 && ValidAnt <= 3);
+    ASSERT(!(Mask >> RTL_NUMBER_OF(IwlRates)));
 
     if (!Mask)
         return 0;
-    while (!(Mask & (1 << Rate)))
-        Rate++;
-    for (i = 0; i < Count; i++)
-    {
-        if (Rssi >= Table[i].Rssi && (Mask & (1 << Table[i].Index)))
-        {
-            Rate = Table[i].Index;
-            break;
-        }
-    }
 
-    Ant = ValidAnt & (ULONG)-(LONG)ValidAnt;
+    for (Rate = 0; Rate < RTL_NUMBER_OF(IwlRates); Rate++)
+    {
+        BOOLEAN Slowest = !(Mask >> Rate >> 1);
+
+        if (Mask & (1 << Rate) && (Count || Slowest || Rssi >= IwlRates[Rate].MinRssi))
+            Usable[Count++] = (UCHAR)Rate;
+    }
+    ASSERT(Count);
 
     RtlZeroMemory(Cmd, IWL_LQ_CMD_SIZE);
     Cmd[0] = StaId;
-    Cmd[4] = 1 << IWL_LQ_FLAG_COLOR_POS;
-    Cmd[6] = (UCHAR)Ant;
-    Cmd[7] = IWL_ANT_AB;
+    Cmd[6] = ValidAnt & 1 ? 1 : 2;      /* single_stream_ant_msk */
+    Cmd[7] = 3;                         /* dual_stream_ant_msk */
     IwlPut16(Cmd + 12, IWL_LQ_AGG_TIME_LIMIT);
-    Cmd[14] = IWL_LQ_AGG_DISABLE_START;
-    Cmd[15] = IWL_LQ_AGG_FRAME_LIMIT;
-    for (i = 0; i < IWL_LQ_MAX_RETRY; i++)
+    Cmd[14] = IWL_LQ_AGG_MAX_TRIES;
+    Cmd[15] = IWL_LQ_NO_AGGREGATION;
+    for (Try = 0; Try < IWL_LQ_TRIES; Try++)
     {
-        Entry = IwlLegacyPlcp[Rate] | (Ant << RATE_MCS_ANT_POS) | (Rate < IWL_LEGACY_CCK_RATES ? RATE_MCS_CCK_MSK_V1 : 0);
-        IwlPut32(Cmd + 20 + 4 * i, Entry);
-        if (ValidAnt == IWL_ANT_AB)
-            Ant ^= IWL_ANT_AB;
-        if (i >= IWL_LQ_INITIAL_RATES * IWL_LQ_INITIAL_RETRIES || i % IWL_LQ_INITIAL_RETRIES == IWL_LQ_INITIAL_RETRIES - 1)
-            Rate = IwlLowerRate(Mask, Rate);
+        ULONG Antenna = ValidAnt == 3 ? 1 + Try % 2 : ValidAnt;
+
+        Rate = Usable[Try * Count / IWL_LQ_TRIES];
+        IwlPut32(Cmd + 20 + 4 * Try, IwlRates[Rate].Plcp | (Antenna << RATE_MCS_ANT_POS) |
+                                     (IwlRates[Rate].Cck ? RATE_MCS_CCK_MSK_V1 : 0));
     }
     return IWL_LQ_CMD_SIZE;
 }
 
-/* The speed of a link quality table's first rate, in units of 100 bps (OID_GEN_LINK_SPEED); 0 if it is no legacy rate */
+/* The speed of a link quality command's first try, in units of 100 bps (OID_GEN_LINK_SPEED) */
 ULONG
 IwlLqLinkSpeed(const UCHAR *Cmd)
 {
-    ULONG Plcp = IwlGet32(Cmd + 20) & 0xFF, Rate;
+    ULONG Rate = 0;
 
-    for (Rate = 0; Rate < IWL_LEGACY_RATES; Rate++)
-    {
-        if (IwlLegacyPlcp[Rate] == Plcp)
-            return IwlLegacyUnits[Rate] * 5000;
-    }
-    return 0;
+    while (Rate < RTL_NUMBER_OF(IwlRates) - 1 && IwlRates[Rate].Plcp != Cmd[20])
+        Rate++;
+    ASSERT(IwlRates[Rate].Plcp == Cmd[20]);
+    return IwlRates[Rate].Units * 5000;
 }

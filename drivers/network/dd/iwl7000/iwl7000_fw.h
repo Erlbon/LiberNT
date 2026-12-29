@@ -1,8 +1,9 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Firmware (.ucode TLV) file parser interface
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #pragma once
@@ -19,6 +20,11 @@ typedef size_t SIZE_T;
 #endif
 
 #define IWL_FW_MAX_SECTIONS         64
+
+/* Paged firmware (fw/img.h): 4 KB pages in blocks of 8, at most 32 blocks */
+#define IWL_FW_PAGING_SIZE          0x1000
+#define IWL_FW_PAGING_BLOCK_SIZE    0x8000
+#define IWL_FW_PAGING_MAX_BLOCKS    32
 
 /* Offsets that stand in for a section's device address in the section list */
 #define IWL_CPU1_CPU2_SEPARATOR_SECTION 0xFFFFCCCC
@@ -50,6 +56,8 @@ typedef struct _IWL_FW_IMAGE
 #define IWL_FW_CAPA_WORDS           4
 #define IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT 67
 #define IWL_UCODE_TLV_CAPA_UMAC_SCAN        2
+#define IWL_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT  9
+#define IWL_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT      37
 
 /* API flag n (IWL_UCODE_TLV_API_*) is bit (n % 32) of Api[n / 32] */
 #define IWL_UCODE_TLV_API_STA_TYPE          30

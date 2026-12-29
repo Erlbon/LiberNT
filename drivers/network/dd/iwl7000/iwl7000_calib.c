@@ -1,11 +1,12 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Configuration commands around the firmware start, ported from mvm/fw.c
  *              (iwl_run_init_mvm_ucode, iwl_mvm_up), mvm/coex.c (iwl_mvm_send_bt_init_conf)
  *              and iwl-phy-db.c: BT_CONFIG, TX_ANT_CONFIGURATION, PHY_CONFIGURATION, the
  *              INIT calibration results (PHY DB) and their replay into the REGULAR image
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"
@@ -18,6 +19,12 @@
 #define IWL_NTFY_INIT_COMPLETE          0x04
 #define IWL_DATA_PATH_GROUP             0x05
 #define IWL_CMD_DQA_ENABLE              0x00
+#define IWL_SYSTEM_GROUP                0x02
+#define IWL_CMD_SOC_CONFIGURATION       0x01
+#define IWL_SOC_CONFIG_DISCRETE         0x1
+#define IWL_PHY_OPS_GROUP               0x04
+#define IWL_CMD_TEMP_REPORTING_THRESHOLDS   0x04
+#define IWL_TEMP_REPORTING_CMD_SIZE     20      /* struct temp_report_ths_cmd: a count and 8 thresholds of 16 bits */
 
 #define IWL_BT_COEX_NW                  0x1
 #define IWL_BT_COEX_MPLUT_ENABLED       0x01
@@ -121,9 +128,9 @@ IwlSendTxAntConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw)
 }
 
 /*
- * iwl_send_phy_cfg_cmd, version 1 of the command. The firmware file has a command version list
- * (TLV 48, not parsed here) but no entry for PHY_CONFIGURATION, so Linux would use version 1 too;
- * a firmware that lists version 3 is not handled.
+ * iwl_send_phy_cfg_cmd, version 1 of the command. The command version list of the firmware file
+ * (TLV 48, not parsed here) has no entry for PHY_CONFIGURATION in the 7265D file and version 2 in the
+ * 9260 file, and Linux sends version 1 for both; a firmware that lists version 3 is not handled.
  */
 NDIS_STATUS
 IwlSendPhyConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw, IWL_UCODE_TYPE Image)
@@ -148,6 +155,25 @@ IwlSendDqaEnable(IWL_DEVICE *Dev)
 
     IwlPut32(Cmd, IWL_CMD_QUEUE);
     return IwlSendSimple(Dev, IWL_WIDE_ID(IWL_DATA_PATH_GROUP, IWL_CMD_DQA_ENABLE), Cmd, sizeof(Cmd));
+}
+
+/* iwl_set_soc_latency for a card of its own (not integrated in the chipset), which has no extra crystal latency */
+NDIS_STATUS
+IwlSendSocLatency(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[8] = {0};
+
+    IwlPut32(Cmd, IWL_SOC_CONFIG_DISCRETE);
+    return IwlSendSimple(Dev, IWL_WIDE_ID(IWL_SYSTEM_GROUP, IWL_CMD_SOC_CONFIGURATION), Cmd, sizeof(Cmd));
+}
+
+/* iwl_mvm_send_temp_report_ths_cmd without thresholds: from then on the firmware stops an overheating card by itself */
+NDIS_STATUS
+IwlSendTempThresholds(IWL_DEVICE *Dev)
+{
+    UCHAR Cmd[IWL_TEMP_REPORTING_CMD_SIZE] = {0};
+
+    return IwlSendSimple(Dev, IWL_WIDE_ID(IWL_PHY_OPS_GROUP, IWL_CMD_TEMP_REPORTING_THRESHOLDS), Cmd, sizeof(Cmd));
 }
 
 /* The wait of iwl_run_init_mvm_ucode for INIT_COMPLETE_NOTIF */
