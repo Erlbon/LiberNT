@@ -1,9 +1,10 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Register access, periphery access and NIC power-up, ported from the
  *              Linux iwlwifi pcie transport (pcie/trans.c, iwl-trans.c, pcie/utils.h)
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  *
  * All of this runs from the miniport initialize path at PASSIVE_LEVEL, one thread
  * at a time, so Linux's reg_lock around nic access is not ported.

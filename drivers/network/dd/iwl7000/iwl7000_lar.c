@@ -1,9 +1,10 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Device power and location aware regulatory (LAR) setup, ported from
  *              iwl_mvm_power_update_device, iwl_mvm_init_mcc and iwl_mvm_update_mcc
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"

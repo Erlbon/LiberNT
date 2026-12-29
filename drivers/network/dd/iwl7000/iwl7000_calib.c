@@ -1,11 +1,12 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Configuration commands around the firmware start, ported from mvm/fw.c
  *              (iwl_run_init_mvm_ucode, iwl_mvm_up), mvm/coex.c (iwl_mvm_send_bt_init_conf)
  *              and iwl-phy-db.c: BT_CONFIG, TX_ANT_CONFIGURATION, PHY_CONFIGURATION, the
  *              INIT calibration results (PHY DB) and their replay into the REGULAR image
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"

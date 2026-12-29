@@ -1,10 +1,11 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Firmware load to device SRAM and wait for the ALIVE notification, ported from
  *              iwl_trans_pcie_start_fw, iwl_pcie_load_given_ucode and the section loaders in
  *              the Linux pcie/trans.c, and iwl_mvm_load_ucode_wait_alive in mvm/fw.c
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"

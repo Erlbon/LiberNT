@@ -1,9 +1,10 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Connect logic (MLME): open-system authentication, association, session protection and the
  *              NDIS indications nwifi expects. The time event commands are from the Linux mvm/time-event.c.
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"
@@ -836,14 +837,14 @@ IwlLeave(IWL_DEVICE *Dev, BOOLEAN SendDeauth)
         IwlIndicateLinkState(Dev, FALSE);
 }
 
-/* rs_initialize_lq for the AP station once it is associated; without it data stays at the lowest rate */
+/* The rates for the AP station once it is associated; without them data stays at the lowest rate */
 static
 VOID
 IwlSetLq(IWL_DEVICE *Dev, const IWL_BSS *Bss)
 {
     UCHAR Cmd[IWL_LQ_CMD_SIZE];
     BOOLEAN Is5Ghz = Bss->Channel > 14;
-    ULONG Size = IwlBuildLqCmd(Cmd, IWL_AP_STA_ID, IwlLegacyRateMask(Bss->Ies, Bss->IeLength, Is5Ghz), Is5Ghz, Bss->Rssi,
+    ULONG Size = IwlBuildLqCmd(Cmd, IWL_AP_STA_ID, IwlLegacyRateMask(Bss->Ies, Bss->IeLength, Is5Ghz), Bss->Rssi,
                                IwlValidTxAnt(Dev, Dev->Fw));
 
     if (Size && IwlSendCommand(Dev, IWL_LQ_CMD, Cmd, Size, NULL, 0, NULL, 0, NULL) == NDIS_STATUS_SUCCESS)

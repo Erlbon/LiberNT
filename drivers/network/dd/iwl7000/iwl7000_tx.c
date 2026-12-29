@@ -1,12 +1,13 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Host command queue setup, ported from iwl_pcie_tx_alloc, iwl_pcie_tx_init,
  *              iwl_pcie_tx_start and iwl_trans_pcie_txq_enable in the Linux pcie/tx.c.
  *              Queue 0 is the command queue; the BSS queue 4 carries every frame to the AP
  *              (management frames and EAPOL, from iwl_trans_pcie_tx and mvm/tx.c). Aggregation, QoS
  *              and encryption by the firmware come with M6.
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"

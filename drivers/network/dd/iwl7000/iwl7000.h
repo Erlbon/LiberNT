@@ -1,10 +1,11 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     Device context, register definitions and internal interfaces.
  *              Register values are from the Linux iwlwifi headers iwl-csr.h,
  *              iwl-prph.h and iwl-fh.h.
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #pragma once
@@ -666,7 +667,7 @@ NDIS_STATUS IwlRemoveApSta(IWL_DEVICE *Dev);
 ULONG IwlBuildStaKeyCmd(PUCHAR Cmd, const IWL_KEY_REQUEST *Key);
 NDIS_STATUS IwlSetStaKey(IWL_DEVICE *Dev, const IWL_KEY_REQUEST *Key);
 ULONG IwlLegacyRateMask(const UCHAR *Ies, ULONG Length, BOOLEAN Is5Ghz);
-ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, BOOLEAN Is5Ghz, LONG Rssi, ULONG ValidAnt);
+ULONG IwlBuildLqCmd(PUCHAR Cmd, UCHAR StaId, ULONG Mask, LONG Rssi, ULONG ValidAnt);
 ULONG IwlValidTxAnt(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 ULONG IwlLqLinkSpeed(const UCHAR *Cmd);
 VOID IwlRxCounters(const volatile LONG *RxData, PULONG Ok, PULONG Errors, PULONG NoBuffer);

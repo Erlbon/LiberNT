@@ -1,10 +1,11 @@
 /*
  * PROJECT:     LiberNT Intel Wireless 7000 Series Native 802.11 Miniport
- * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+ * LICENSE:     GPL-3.0-or-later AND BSD-3-Clause (the parts from Linux iwlwifi, see COPYING.iwlwifi)
  * PURPOSE:     NVM read through NVM_ACCESS_CMD and the MAC address, ported from
  *              iwl_nvm_read_chunk and iwl_nvm_read_section in mvm/nvm.c and iwl_set_hw_address
  *              in iwl-nvm-parse.c (the non-8000 path)
  * COPYRIGHT:   Copyright 2026 Erlbon
+ *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #include "iwl7000.h"

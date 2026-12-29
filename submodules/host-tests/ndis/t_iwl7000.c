@@ -24,6 +24,7 @@ static LONG Exchange(volatile LONG *Target, LONG Value);
 #include "drivers/network/dd/iwl7000/iwl7000_load.c"
 #include "drivers/network/dd/iwl7000/iwl7000_tx.c"
 #include "drivers/network/dd/iwl7000/iwl7000_nvm.c"
+#include "drivers/network/dd/iwl7000/iwl7000_sta.c"
 #undef InterlockedExchange
 #define InterlockedExchange Exchange
 #include "drivers/network/dd/iwl7000/iwl7000_rx.c"
@@ -292,6 +293,7 @@ BOOLEAN IwlScanHandleNotification(IWL_DEVICE *Device, const UCHAR *Packet, ULONG
     ScanPackets += Packet[4] == 0x77 && Packet[5] == 0;
     return TRUE;
 }
+VOID IwlPut16(PUCHAR Out, ULONG Value) { memcpy(Out, &Value, 2); }
 VOID IwlPut32(PUCHAR Out, ULONG Value) { memcpy(Out, &Value, 4); }
 ULONG IwlGet32(const UCHAR *In) { ULONG Value; memcpy(&Value, In, 4); return Value; }
 
@@ -643,6 +645,66 @@ static VOID TestInterruptMaskRace(VOID)
     HOST_CHECK_MSG(Csr[IWL_CSR_INT_MASK / 4] == IWL_CSR_INI_SET_MASK, "the mask is %#x", Csr[IWL_CSR_INT_MASK / 4]);
 }
 
+/* The speed in units of 500 kbit/s of a rate in a link quality command (enum iwl_rate_plcp and RATE_MCS_CCK in fw/api/rs.h) */
+static ULONG RateUnits(ULONG RateNFlags)
+{
+    static const UCHAR Ofdm[16] = { [13] = 12, [15] = 18, [5] = 24, [7] = 36, [9] = 48, [11] = 72, [1] = 96, [3] = 108 };
+    ULONG Plcp = RateNFlags & 0xFF;
+
+    if (RateNFlags & 0x200)
+        return Plcp == 10 || Plcp == 20 || Plcp == 55 || Plcp == 110 ? Plcp / 5 : 0;
+    return Plcp < 16 ? Ofdm[Plcp] : 0;
+}
+
+static VOID TestRates(VOID)
+{
+    /* SSID, supported rates 1b 2b 5.5b 11b 18 24 36 54, a channel, extended rates 6 9 12 48, and an element cut short */
+    static const UCHAR Mixed[] = { 0, 1, 'x', 1, 8, 0x82, 0x84, 0x8B, 0x96, 36, 48, 72, 108, 3, 1, 6, 50, 4, 12, 18, 24, 96, 1, 9, 2 };
+    static const UCHAR Old[] = { 1, 2, 0x82, 0x84 }, Unknown[] = { 1, 1, 0xFF };
+    static const struct { const UCHAR *Ies; ULONG Length; BOOLEAN Is5Ghz; LONG Rssi; ULONG First, Last, Different; } Cases[] =
+    {
+        { Mixed, sizeof(Mixed), FALSE, -40, 108, 2, 12 }, { Mixed, sizeof(Mixed), FALSE, -65, 108, 2, 12 },
+        { Mixed, sizeof(Mixed), FALSE, -66, 96, 2, 11 }, { Mixed, sizeof(Mixed), FALSE, -72, 48, 2, 9 },
+        { Mixed, sizeof(Mixed), FALSE, -82, 12, 2, 4 }, { Mixed, sizeof(Mixed), FALSE, -83, 2, 2, 1 },
+        { Mixed, sizeof(Mixed), TRUE, -40, 108, 12, 8 }, { Mixed, sizeof(Mixed), TRUE, -79, 24, 12, 3 },
+        { Mixed, sizeof(Mixed), TRUE, -95, 12, 12, 1 }, { Old, sizeof(Old), FALSE, -40, 4, 2, 2 },
+    };
+    UCHAR Cmd[IWL_LQ_CMD_SIZE];
+    ULONG i, Antennas, Try;
+
+    HOST_CHECK(!IwlLegacyRateMask(NULL, 0, FALSE) && !IwlLegacyRateMask(Unknown, sizeof(Unknown), FALSE));
+    HOST_CHECK(!IwlLegacyRateMask(Old, sizeof(Old), TRUE) && !IwlLegacyRateMask(Old, sizeof(Old) - 1, FALSE));
+    HOST_CHECK(!IwlBuildLqCmd(Cmd, 0, 0, -40, 1));
+
+    for (i = 0; i < RTL_NUMBER_OF(Cases); i++)
+    {
+        ULONG Mask = IwlLegacyRateMask(Cases[i].Ies, Cases[i].Length, Cases[i].Is5Ghz);
+
+        for (Antennas = 1; Antennas <= 3; Antennas++)
+        {
+            ULONG Previous = 0, Different = 0, Wrong = 0;
+
+            memset(Cmd, 0xEE, sizeof(Cmd));
+            HOST_CHECK(IwlBuildLqCmd(Cmd, 5, Mask, Cases[i].Rssi, Antennas) == 88);
+            HOST_CHECK(Cmd[0] == 5 && !IwlGet32(Cmd + 1) && Cmd[6] == (Antennas == 2 ? 2 : 1) && Cmd[7] == 3 && !IwlGet32(Cmd + 8));
+            HOST_CHECK(IwlGet32(Cmd + 12) == (4000 | 3 << 16 | 1 << 24) && !IwlGet32(Cmd + 16) && !IwlGet32(Cmd + 84));
+            for (Try = 0; Try < 16; Try++)
+            {
+                ULONG Rate = IwlGet32(Cmd + 20 + 4 * Try), Units = RateUnits(Rate);
+
+                Wrong += !Units || (Try && Units > Previous) || Rate & ~(0xC2FFUL);
+                Wrong += Rate >> 14 != (Antennas == 3 ? 1 + Try % 2 : Antennas);
+                Different += Units != Previous;
+                Previous = Units;
+            }
+            HOST_CHECK_MSG(!Wrong && Different == Cases[i].Different && Previous == Cases[i].Last &&
+                           RateUnits(IwlGet32(Cmd + 20)) == Cases[i].First, "case %u, antennas %u: %u wrong, %u rates, from %u to %u",
+                           i, Antennas, Wrong, Different, RateUnits(IwlGet32(Cmd + 20)), Previous);
+            HOST_CHECK(IwlLqLinkSpeed(Cmd) == Cases[i].First * 5000);
+        }
+    }
+}
+
 int main(void)
 {
     TestParser();
@@ -658,5 +720,6 @@ int main(void)
     TestReceive();
     Test7265();
     TestInterruptMaskRace();
+    TestRates();
     return HOST_CHECK_DONE();
 }
