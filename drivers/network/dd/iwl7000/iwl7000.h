@@ -505,7 +505,7 @@ typedef struct _IWL_TX_CRYPTO
 #define IWL_RX_DATA_AMSDU       3
 #define IWL_RX_DATA_HTC         4   /* QoS frame with an HT control field */
 #define IWL_RX_DATA_DECRYPT     5   /* protected, but not decrypted as CCMP with a good MIC */
-#define IWL_RX_DATA_CLEAR       6   /* unprotected, other than EAPOL, while the pairwise key is in */
+#define IWL_RX_DATA_CLEAR       6   /* unprotected, other than EAPOL, on a secured network */
 #define IWL_RX_DATA_SHORT       7
 #define IWL_RX_DATA_NO_NBL      8   /* no memory or the pool is empty */
 #define IWL_RX_DATA_KINDS       9
@@ -594,7 +594,7 @@ typedef struct _IWL_DEVICE
     volatile LONG LinkSpeed;            /* the first rate of the table in units of 100 bps while connected, else 0 */
     volatile LONG TxOk, TxError;        /* data frames put on the ring, and those that failed */
     volatile LONG64 TxBytes, RxBytes;   /* 802.11 bytes of those, and of the frames indicated up */
-    volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware: clear data is refused */
+    volatile LONG PairwiseKey;          /* the pairwise key of the connection is in the firmware */
     BOOLEAN ConnSecure;                 /* the connection is WPA2-PSK: data waits for the pairwise key */
     UCHAR PtkKey[16];                   /* the pairwise key and its last packet number, under Tx.BssLock; wiped when the connection ends */
     ULONGLONG PtkPn;
@@ -684,7 +684,7 @@ ULONG IwlEapolDataOffset(const UCHAR *Frame, ULONG Length);
 VOID IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status);
 VOID IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl);
 ULONG IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header);
-ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid, BOOLEAN PairwiseKey, PULONG OutLength);
+ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid, BOOLEAN Secure, PULONG OutLength);
 BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
 NDIS_STATUS IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
 BOOLEAN IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);

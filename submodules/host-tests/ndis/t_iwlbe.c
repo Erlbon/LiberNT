@@ -1265,6 +1265,8 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
     HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && (SentFlags & 2));
     ReceiveData(0, 1, FALSE, 3, TRUE);
     CheckReceived(1);
+    ReceiveData(0, 2, FALSE, 3, FALSE);
+    CheckReceived(1);
     HOST_CHECK(Send(FALSE, 150) != NDIS_STATUS_SUCCESS);
     HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS && SetKey(TRUE, 1) == NDIS_STATUS_SUCCESS && Fw.Keys == 0x12);
     HOST_CHECK(IwlGet32(Last(0x30A) + 36) == 0);

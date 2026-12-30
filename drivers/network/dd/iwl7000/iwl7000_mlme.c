@@ -422,7 +422,7 @@ IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header)
  */
 ULONG
 IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid,
-               BOOLEAN PairwiseKey, PULONG OutLength)
+               BOOLEAN Secure, PULONG OutLength)
 {
     ULONG Header = IWL_HDR_SIZE_NONQOS + ((Frame[0] & 0xFC) == IWL_FC_QOS_DATA ? 2 : 0);
     ULONG Crypt = 0;
@@ -448,7 +448,7 @@ IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const
             return IWL_RX_DATA_DECRYPT;
         Crypt = IWL_CCMP_HEADER_LENGTH;
     }
-    else if (PairwiseKey && !IwlEapolDataOffset(Frame, Length))
+    else if (Secure && !IwlEapolDataOffset(Frame, Length))
         return IWL_RX_DATA_CLEAR;
 
     if (Length < Header + Crypt + sizeof(IwlEapolSnap) + (Crypt ? IWL_CCMP_MIC_LENGTH : 0))
@@ -1017,7 +1017,7 @@ IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
         InterlockedIncrement(&Dev->RxData[IWL_RX_DATA_NO_NBL]);
         return;
     }
-    Verdict = IwlBuildDataRx(Buffer, Frame, Length, Status, Dev->MacAddress, Dev->ConnBssid, Dev->PairwiseKey != 0, &OutLength);
+    Verdict = IwlBuildDataRx(Buffer, Frame, Length, Status, Dev->MacAddress, Dev->ConnBssid, Dev->ConnSecure, &OutLength);
     if (Verdict == IWL_RX_DATA_OK)
     {
         Mdl = NdisAllocateMdl(Dev->AdapterHandle, Buffer, OutLength);
