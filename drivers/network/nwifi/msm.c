@@ -1683,7 +1683,7 @@ NwifiMsmSetKey(
                                        Key->KeyData, Key->KeyLength);
     }
     return NwifiInstallGroupKey(Msm->Adapter, Key->Algorithm, Key->KeyId,
-                                Key->KeyData, Key->KeyLength);
+                                Key->KeyData, Key->KeyLength, NULL);
 }
 
 /* ===========================================================================

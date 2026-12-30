@@ -659,7 +659,8 @@ static void TestHandshake(void)
                   after.gtkKeyId == 2 && after.gtk[0] == 0xC0 && after.gtk[15] == 0xCF, NULL, NULL, 0);
             Check("group rekey installs IGTK id 5",
                   after.igtkKeyId == 5 && after.igtk[0] == 0xD0 && after.igtkIpn[0] == 0x10, NULL, NULL, 0);
-            Check("group rekey bumps the group serial", after.groupSerial == before.groupSerial + 1, NULL, NULL, 0);
+            Check("group rekey bumps the key serials",
+                  after.gtkSerial == before.gtkSerial + 1 && after.igtkSerial == before.igtkSerial + 1, NULL, NULL, 0);
             CheckBytes("group rekey keeps the PTK", after.ptk, before.ptk, 48);
 
             replyLen = sizeof(reply);

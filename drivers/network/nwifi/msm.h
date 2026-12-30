@@ -278,12 +278,14 @@ NDIS_STATUS NwifiInstallPairwiseKey(
     _In_ ULONG KeyLength);
 
 /* OID_DOT11_CIPHER_DEFAULT_KEY (+ CIPHER_DEFAULT_KEY_ID): install a group (GTK)
- * / default cipher key at the given key index. */
+ * / default cipher key at the given key index.  Rsc is the CCMP/TKIP receive
+ * counter the key starts at, NULL for zero. */
 NDIS_STATUS NwifiInstallGroupKey(
     _In_ struct _NWIFI_ADAPTER *Adapter,
     _In_ DOT11_CIPHER_ALGORITHM Algorithm,
     _In_ UCHAR KeyId,
     _In_reads_bytes_(KeyLength) PUCHAR Key,
-    _In_ ULONG KeyLength);
+    _In_ ULONG KeyLength,
+    _In_reads_bytes_opt_(6) const UCHAR *Rsc);
 
 #endif /* _NWIFI_MSM_H_ */

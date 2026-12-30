@@ -42,6 +42,7 @@ extern "C" {
 #define RSNA_GTK_MAX_LEN      32
 #define RSNA_IGTK_MAX_LEN     32
 #define RSNA_IPN_LEN          6
+#define RSNA_RSC_LEN          6           /* PN0 first, as in the Key RSC     */
 
 /* Cipher suite the handshake is running for. */
 typedef enum _RSNA_CIPHER
@@ -93,12 +94,17 @@ typedef struct _RSNA_KEYS
     rsna_u8     gtk[RSNA_GTK_MAX_LEN];
     rsna_size   gtkLen;
     rsna_u8     gtkKeyId;       /* group key index from the GTK KDE             */
+    rsna_u8     gtkRsc[RSNA_RSC_LEN];       /* receive counter the GTK starts at */
 
     rsna_u8     igtk[RSNA_IGTK_MAX_LEN];
     rsna_size   igtkLen;
     rsna_u16    igtkKeyId;
     rsna_u8     igtkIpn[RSNA_IPN_LEN];
-    rsna_u32    groupSerial;
+
+    /* Count the keys received: a retransmitted key must not be installed again (KRACK). */
+    rsna_u32    ptkSerial;
+    rsna_u32    gtkSerial;
+    rsna_u32    igtkSerial;
 } RSNA_KEYS;
 
 /* Supplicant context.  Defined here so it can be stack or pool allocated. */
@@ -135,8 +141,11 @@ typedef struct _RSNA_CTX
     int         haveAnonce;
     int         haveSnonce;
 
-    rsna_u8     replayCounter[8];           /* last replay counter answered     */
+    rsna_u8     replayCounter[8];           /* of the last frame with a good MIC */
     int         haveReplay;
+
+    /* PTK of the handshake in progress: message 1 has no MIC, so keys.ptk waits for message 3. */
+    rsna_u8     tptk[RSNA_PTK_MAX_LEN];
 
     /* Derived keys (valid once state == COMPLETED). */
     RSNA_KEYS   keys;

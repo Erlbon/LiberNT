@@ -237,6 +237,7 @@ static void RsnaResetHandshake(RSNA_CTX *ctx)
     RsnaMemset(ctx->anonce, 0, RSNA_NONCE_LEN);
     RsnaMemset(ctx->snonce, 0, RSNA_NONCE_LEN);
     RsnaMemset(ctx->replayCounter, 0, 8);
+    RsnaMemset(ctx->tptk, 0, sizeof(ctx->tptk));
     RsnaMemset(&ctx->keys, 0, sizeof(ctx->keys));
     ctx->lastError = RSNA_OK;
 }
@@ -450,6 +451,22 @@ static void RsnaComputeMic(int keyDescVer, int akm, const rsna_u8 *kck,
     }
 }
 
+#define RSNA_MIC_FRAME_MAX 512
+
+/* Whether the frame's MIC verifies under kck; frameLen is at most RSNA_MIC_FRAME_MAX. */
+static int RsnaCheckMic(const RSNA_CTX *ctx, const rsna_u8 *kck,
+                        const rsna_u8 *frame, rsna_size frameLen)
+{
+    rsna_u8 frameBuf[RSNA_MIC_FRAME_MAX];
+    rsna_u8 calcMic[KEYDESC_MIC_LEN];
+
+    RsnaMemcpy(frameBuf, frame, frameLen);
+    RsnaMemset(frameBuf + EAPOL_HDR_LEN + KEYDESC_OFF_MIC, 0, KEYDESC_MIC_LEN);
+    RsnaComputeMic(ctx->keyDescVer, ctx->akm, kck, frameBuf, frameLen, calcMic);
+    RsnaMemset(frameBuf, 0, sizeof(frameBuf));
+    return RsnaSecureEqual(frame + EAPOL_HDR_LEN + KEYDESC_OFF_MIC, calcMic, KEYDESC_MIC_LEN);
+}
+
 /* ------------------------------------------------------------------ */
 /* GTK KDE extraction                                                */
 /* ------------------------------------------------------------------ */
@@ -459,7 +476,7 @@ static void RsnaComputeMic(int keyDescVer, int akm, const rsna_u8 *kck,
  * ctx->keys:
  *   0xDD len 00-0F-AC 01 <keyid+tx byte> <reserved> <GTK...>
  */
-static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
+static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx, const rsna_u8 *rsc,
                                   const rsna_u8 *kd, rsna_size kdLen)
 {
     rsna_size pos = 0;
@@ -491,21 +508,30 @@ static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
             if (kdeType == KDE_TYPE_GTK && kdeDataLen >= GTK_KDE_HDR_LEN)
             {
                 rsna_size gtkLen = kdeDataLen - GTK_KDE_HDR_LEN;
+                rsna_u8 keyId = (rsna_u8)(kdeData[GTK_KDE_OFF_KEYID] & 0x03);
                 if (gtkLen == 0 || gtkLen > RSNA_GTK_MAX_LEN)
                     return RSNA_ERR_NO_GTK;
 
-                ctx->keys.gtkKeyId = (rsna_u8)(kdeData[GTK_KDE_OFF_KEYID] & 0x03);
+                if (keyId != ctx->keys.gtkKeyId || gtkLen != ctx->keys.gtkLen ||
+                    RsnaMemcmp(kdeData + GTK_KDE_OFF_GTK, ctx->keys.gtk, gtkLen) != 0)
+                    ctx->keys.gtkSerial++;
+                ctx->keys.gtkKeyId = keyId;
                 RsnaMemcpy(ctx->keys.gtk, kdeData + GTK_KDE_OFF_GTK, gtkLen);
                 ctx->keys.gtkLen = gtkLen;
+                RsnaMemcpy(ctx->keys.gtkRsc, rsc, RSNA_RSC_LEN);
                 haveGtk = 1;
             }
             else if (kdeType == KDE_TYPE_IGTK && kdeDataLen > 2 + RSNA_IPN_LEN)
             {
                 rsna_size igtkLen = kdeDataLen - 2 - RSNA_IPN_LEN;
+                rsna_u16 keyId = (rsna_u16)(kdeData[0] | (kdeData[1] << 8));
                 if (igtkLen > RSNA_IGTK_MAX_LEN)
                     return RSNA_ERR_MALFORMED;
 
-                ctx->keys.igtkKeyId = (rsna_u16)(kdeData[0] | (kdeData[1] << 8));
+                if (keyId != ctx->keys.igtkKeyId || igtkLen != ctx->keys.igtkLen ||
+                    RsnaMemcmp(kdeData + 2 + RSNA_IPN_LEN, ctx->keys.igtk, igtkLen) != 0)
+                    ctx->keys.igtkSerial++;
+                ctx->keys.igtkKeyId = keyId;
                 RsnaMemcpy(ctx->keys.igtkIpn, kdeData + 2, RSNA_IPN_LEN);
                 RsnaMemcpy(ctx->keys.igtk, kdeData + 2 + RSNA_IPN_LEN, igtkLen);
                 ctx->keys.igtkLen = igtkLen;
@@ -517,7 +543,6 @@ static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
 
     if (!haveGtk)
         return RSNA_ERR_NO_GTK;
-    ctx->keys.groupSerial++;
     return RSNA_OK;
 }
 
@@ -582,6 +607,8 @@ static RSNA_STATUS RsnaDecryptKeyData(RSNA_CTX *ctx,
  */
 static rsna_size RsnaBuildReply(RSNA_CTX *ctx,
                                 rsna_u16 keyInfo,
+                                const rsna_u8 *kck,
+                                const rsna_u8 *replay,
                                 const rsna_u8 *nonce,
                                 const rsna_u8 *keyData, rsna_size keyDataLen,
                                 rsna_u8 *out, rsna_size outCap)
@@ -617,7 +644,7 @@ static rsna_size RsnaBuildReply(RSNA_CTX *ctx,
                                                   : RSNA_TK_CCMP_LEN));
 
     /* Echo the AP's replay counter. */
-    RsnaMemcpy(&body[KEYDESC_OFF_REPLAY], ctx->replayCounter, KEYDESC_REPLAY_LEN);
+    RsnaMemcpy(&body[KEYDESC_OFF_REPLAY], replay, KEYDESC_REPLAY_LEN);
 
     /* Key Nonce: SNonce for msg2; all-zero (from the memset) for msg4. */
     if (nonce != RSNA_NULL)
@@ -631,7 +658,7 @@ static rsna_size RsnaBuildReply(RSNA_CTX *ctx,
     /* MIC over the whole frame with the MIC field (still) zeroed. */
     if (keyInfo & KEYINFO_KEY_MIC)
     {
-        RsnaComputeMic(ctx->keyDescVer, ctx->akm, ctx->keys.ptk, out, frameLen, mic);
+        RsnaComputeMic(ctx->keyDescVer, ctx->akm, kck, out, frameLen, mic);
         RsnaMemcpy(&body[KEYDESC_OFF_MIC], mic, KEYDESC_MIC_LEN);
     }
 
@@ -642,16 +669,21 @@ static rsna_size RsnaBuildReply(RSNA_CTX *ctx,
 /* Handshake message handlers                                         */
 /* ------------------------------------------------------------------ */
 
+static rsna_size RsnaPtkLen(RSNA_CIPHER cipher)
+{
+    return (cipher == RSNA_CIPHER_TKIP) ? RSNA_PTK_TKIP_LEN : RSNA_PTK_CCMP_LEN;
+}
+
 /*
- * msg1 (ANonce, Pairwise, Ack, no MIC): generate the SNonce, derive the PTK,
- * build msg2.
+ * msg1 (ANonce, Pairwise, Ack, no MIC): generate the SNonce, derive the pending
+ * PTK, build msg2.
  */
 static RSNA_STATE RsnaHandleMsg1(RSNA_CTX *ctx,
                                  const rsna_u8 *body,
                                  rsna_u8 *out, rsna_size *outLen)
 {
     rsna_size cap = (out != RSNA_NULL) ? *outLen : 0;
-    rsna_size n, keyDataLen;
+    rsna_size n, keyDataLen, ptkLen;
     rsna_u8 keyData[sizeof(ctx->staRsnIe) + sizeof(ctx->staRsnxe)];
     rsna_u16 keyInfo;
 
@@ -661,26 +693,13 @@ static RSNA_STATE RsnaHandleMsg1(RSNA_CTX *ctx,
         return (ctx->state = RSNA_STATE_FAILED);
     }
 
-    /* Capture the ANonce and the replay counter to echo in msg2. */
     RsnaMemcpy(ctx->anonce, &body[KEYDESC_OFF_NONCE], RSNA_NONCE_LEN);
     ctx->haveAnonce = 1;
-    RsnaMemcpy(ctx->replayCounter, &body[KEYDESC_OFF_REPLAY], 8);
-    ctx->haveReplay = 1;
 
     /* Pick the cipher/PRF width from the Key Descriptor Version. */
-    if (ctx->keyDescVer == KEYINFO_VER_HMAC_MD5_RC4)
-    {
-        ctx->cipher = RSNA_CIPHER_TKIP;
-        ctx->keys.ptkLen = RSNA_PTK_TKIP_LEN;
-        ctx->keys.tkLen = RSNA_TK_TKIP_LEN;
-    }
-    else
-    {
-        ctx->cipher = RSNA_CIPHER_CCMP;
-        ctx->keys.ptkLen = RSNA_PTK_CCMP_LEN;
-        ctx->keys.tkLen = RSNA_TK_CCMP_LEN;
-    }
-    ctx->keys.pairwiseCipher = ctx->cipher;
+    ctx->cipher = (ctx->keyDescVer == KEYINFO_VER_HMAC_MD5_RC4) ? RSNA_CIPHER_TKIP
+                                                                : RSNA_CIPHER_CCMP;
+    ptkLen = RsnaPtkLen(ctx->cipher);
 
     /* Reuse the SNonce while message 1 is being retransmitted.  A new nonce
      * here would derive a different PTK for every retry of the same handshake. */
@@ -696,10 +715,10 @@ static RSNA_STATE RsnaHandleMsg1(RSNA_CTX *ctx,
 
     if (ctx->akm == RSNA_AKM_SAE || ctx->akm == RSNA_AKM_PSK_SHA256)
         RsnaDerivePtkSha256(ctx->pmk, ctx->aa, ctx->spa, ctx->anonce, ctx->snonce,
-                            ctx->keys.ptk, ctx->keys.ptkLen);
+                            ctx->tptk, ptkLen);
     else
         RsnaDerivePtk(ctx->pmk, ctx->aa, ctx->spa, ctx->anonce, ctx->snonce,
-                      ctx->keys.ptk, ctx->keys.ptkLen);
+                      ctx->tptk, ptkLen);
 
     /* Build msg2: Pairwise + MIC, Key Data = STA RSN IE. */
     keyInfo = (rsna_u16)(ctx->keyDescVer & KEYINFO_VERSION_MASK);
@@ -708,7 +727,7 @@ static RSNA_STATE RsnaHandleMsg1(RSNA_CTX *ctx,
     RsnaMemcpy(keyData, ctx->staRsnIe, ctx->staRsnIeLen);
     RsnaMemcpy(keyData + ctx->staRsnIeLen, ctx->staRsnxe, ctx->staRsnxeLen);
     keyDataLen = ctx->staRsnIeLen + ctx->staRsnxeLen;
-    n = RsnaBuildReply(ctx, keyInfo, ctx->snonce,
+    n = RsnaBuildReply(ctx, keyInfo, ctx->tptk, &body[KEYDESC_OFF_REPLAY], ctx->snonce,
                        (keyDataLen > 0) ? keyData : RSNA_NULL,
                        keyDataLen, out, cap);
     if (n == 0 && out != RSNA_NULL)
@@ -721,7 +740,8 @@ static RSNA_STATE RsnaHandleMsg1(RSNA_CTX *ctx,
         *outLen = n;
 
     ctx->lastError = RSNA_OK;
-    ctx->state = RSNA_STATE_PTK_NEGOTIATING;
+    if (ctx->state != RSNA_STATE_COMPLETED)
+        ctx->state = RSNA_STATE_PTK_NEGOTIATING;
     return ctx->state;
 }
 
@@ -735,10 +755,7 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
                                  rsna_u8 *out, rsna_size *outLen)
 {
     rsna_size cap = (out != RSNA_NULL) ? *outLen : 0;
-    rsna_u8 rxMic[KEYDESC_MIC_LEN];
-    rsna_u8 calcMic[KEYDESC_MIC_LEN];
-    rsna_u8 *frameCopy;
-    rsna_u8 frameBuf[512];
+    int pending;
     rsna_u16 kdLen;
     const rsna_u8 *kd;
     rsna_u8 plainKd[512];
@@ -756,47 +773,45 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
         return ctx->state;
     }
 
-    /* ANonce in msg3 must match msg1's ANonce (prevents nonce reuse attacks). */
-    if (RsnaMemcmp(&body[KEYDESC_OFF_NONCE], ctx->anonce, RSNA_NONCE_LEN) != 0)
+    if (frameLen > RSNA_MIC_FRAME_MAX)
     {
         ctx->lastError = RSNA_ERR_MALFORMED;
         return ctx->state;
     }
 
-    /* ---- verify the Key MIC over the frame with MIC field zeroed ---- */
-    if (frameLen > sizeof(frameBuf))
-    {
-        ctx->lastError = RSNA_ERR_MALFORMED;
-        return ctx->state;
-    }
-    RsnaMemcpy(frameBuf, frame, frameLen);
-    frameCopy = frameBuf;
-
-    /* Save received MIC, zero the field in the copy. */
-    RsnaMemcpy(rxMic, &body[KEYDESC_OFF_MIC], KEYDESC_MIC_LEN);
-    RsnaMemset(frameCopy + EAPOL_HDR_LEN + KEYDESC_OFF_MIC, 0, KEYDESC_MIC_LEN);
-
-    RsnaComputeMic(ctx->keyDescVer, ctx->akm, ctx->keys.ptk, frameCopy, frameLen, calcMic);
-    if (!RsnaSecureEqual(rxMic, calcMic, KEYDESC_MIC_LEN))
+    /* The handshake in progress has the ANonce of its msg1 (prevents nonce reuse attacks). */
+    pending = ctx->haveSnonce &&
+              RsnaMemcmp(&body[KEYDESC_OFF_NONCE], ctx->anonce, RSNA_NONCE_LEN) == 0 &&
+              RsnaCheckMic(ctx, ctx->tptk, frame, frameLen);
+    /* Otherwise only the completed handshake's msg3 again, as its msg4 got lost. */
+    if (!pending &&
+        (ctx->state != RSNA_STATE_COMPLETED || !RsnaCheckMic(ctx, ctx->keys.ptk, frame, frameLen)))
     {
         ctx->lastError = RSNA_ERR_MIC;
         return ctx->state;
     }
 
-    /* Commit the replay counter only after MIC verification; it is echoed
-     * in msg4 and becomes the new replay baseline. */
+    /* Commit the replay counter only after MIC verification. */
     RsnaMemcpy(ctx->replayCounter, &body[KEYDESC_OFF_REPLAY], 8);
+    ctx->haveReplay = 1;
 
-    if (ctx->state == RSNA_STATE_COMPLETED)
+    if (!pending)
     {
         replyInfo = (rsna_u16)(ctx->keyDescVer & KEYINFO_VERSION_MASK);
         replyInfo |= KEYINFO_KEY_TYPE | KEYINFO_KEY_MIC | KEYINFO_SECURE;
-        n = RsnaBuildReply(ctx, replyInfo, RSNA_NULL, RSNA_NULL, 0, out, cap);
+        n = RsnaBuildReply(ctx, replyInfo, ctx->keys.ptk, ctx->replayCounter,
+                           RSNA_NULL, RSNA_NULL, 0, out, cap);
         if (outLen != RSNA_NULL)
             *outLen = n;
         ctx->lastError = (n == 0 && out != RSNA_NULL) ? RSNA_ERR_TOO_SMALL : RSNA_OK;
         return ctx->state;
     }
+
+    ctx->keys.pairwiseCipher = ctx->cipher;
+    ctx->keys.ptkLen = RsnaPtkLen(ctx->cipher);
+    ctx->keys.tkLen = (ctx->cipher == RSNA_CIPHER_TKIP) ? RSNA_TK_TKIP_LEN : RSNA_TK_CCMP_LEN;
+    RsnaMemcpy(ctx->keys.ptk, ctx->tptk, sizeof(ctx->keys.ptk));
+    RsnaMemset(ctx->tptk, 0, sizeof(ctx->tptk));
 
     /* ---- decrypt Key Data and extract the GTK ---- */
     kdLen = RsnaGetU16(&body[KEYDESC_OFF_DATALEN]);
@@ -829,7 +844,7 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
         plainLen = kdLen;
     }
 
-    st = RsnaExtractGtk(ctx, plainKd, plainLen);
+    st = RsnaExtractGtk(ctx, &body[KEYDESC_OFF_RSC], plainKd, plainLen);
     if (st != RSNA_OK)
     {
         ctx->lastError = st;
@@ -849,7 +864,8 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
     replyInfo |= KEYINFO_KEY_TYPE | KEYINFO_KEY_MIC | KEYINFO_SECURE;
 
     /* msg4 carries an all-zero Key Nonce. */
-    n = RsnaBuildReply(ctx, replyInfo, RSNA_NULL, RSNA_NULL, 0, out, cap);
+    n = RsnaBuildReply(ctx, replyInfo, ctx->keys.ptk, ctx->replayCounter,
+                       RSNA_NULL, RSNA_NULL, 0, out, cap);
     if (n == 0 && out != RSNA_NULL)
     {
         ctx->lastError = RSNA_ERR_TOO_SMALL;
@@ -861,6 +877,7 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
     /* The SNonce is renewed only for the next handshake.  It must remain
      * stable until a valid message 3 proves this PTK was accepted. */
     ctx->haveSnonce = 0;
+    ctx->keys.ptkSerial++;
     ctx->lastError = RSNA_OK;
     ctx->state = RSNA_STATE_COMPLETED;
     return ctx->state;
@@ -872,9 +889,6 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
                                       rsna_u8 *out, rsna_size *outLen)
 {
     rsna_size cap = (out != RSNA_NULL) ? *outLen : 0;
-    rsna_u8 rxMic[KEYDESC_MIC_LEN];
-    rsna_u8 calcMic[KEYDESC_MIC_LEN];
-    rsna_u8 frameBuf[512];
     rsna_u8 plainKd[512];
     rsna_size plainLen = 0;
     const rsna_u8 *kd;
@@ -884,7 +898,7 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
     RSNA_STATUS st;
     rsna_size n;
 
-    if (ctx->state != RSNA_STATE_COMPLETED || frameLen > sizeof(frameBuf))
+    if (ctx->state != RSNA_STATE_COMPLETED || frameLen > RSNA_MIC_FRAME_MAX)
     {
         ctx->lastError = (ctx->state != RSNA_STATE_COMPLETED) ? RSNA_ERR_STATE : RSNA_ERR_MALFORMED;
         if (outLen != RSNA_NULL)
@@ -892,12 +906,7 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
         return ctx->state;
     }
 
-    RsnaMemcpy(frameBuf, frame, frameLen);
-    RsnaMemcpy(rxMic, &body[KEYDESC_OFF_MIC], KEYDESC_MIC_LEN);
-    RsnaMemset(frameBuf + EAPOL_HDR_LEN + KEYDESC_OFF_MIC, 0, KEYDESC_MIC_LEN);
-    RsnaComputeMic(ctx->keyDescVer, ctx->akm, ctx->keys.ptk, frameBuf, frameLen, calcMic);
-    RsnaMemset(frameBuf, 0, sizeof(frameBuf));
-    if (!RsnaSecureEqual(rxMic, calcMic, KEYDESC_MIC_LEN))
+    if (!RsnaCheckMic(ctx, ctx->keys.ptk, frame, frameLen))
     {
         ctx->lastError = RSNA_ERR_MIC;
         if (outLen != RSNA_NULL)
@@ -930,7 +939,7 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
 
     RsnaMemcpy(&saved, &ctx->keys, sizeof(saved));
     if (st == RSNA_OK)
-        st = RsnaExtractGtk(ctx, plainKd, plainLen);
+        st = RsnaExtractGtk(ctx, &body[KEYDESC_OFF_RSC], plainKd, plainLen);
     RsnaMemset(plainKd, 0, sizeof(plainKd));
     if (st != RSNA_OK)
     {
@@ -947,7 +956,8 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
 
     replyInfo = (rsna_u16)(ctx->keyDescVer & KEYINFO_VERSION_MASK);
     replyInfo |= KEYINFO_KEY_MIC | KEYINFO_SECURE;
-    n = RsnaBuildReply(ctx, replyInfo, RSNA_NULL, RSNA_NULL, 0, out, cap);
+    n = RsnaBuildReply(ctx, replyInfo, ctx->keys.ptk, ctx->replayCounter,
+                       RSNA_NULL, RSNA_NULL, 0, out, cap);
     if (outLen != RSNA_NULL)
         *outLen = n;
     ctx->lastError = (n == 0 && out != RSNA_NULL) ? RSNA_ERR_TOO_SMALL : RSNA_OK;
@@ -1029,26 +1039,12 @@ RSNA_STATE RsnaRxEapol(RSNA_CTX *ctx,
         return ctx->state;
     }
 
-    /* Replay counters: msg1 sets the baseline; msg3 must be strictly greater.
-     * Exception: a MIC'd frame with the *same* counter while COMPLETED is the
-     * AP retransmitting msg3 (lost msg4) -> re-emit msg4. */
+    /* The same counter is accepted only for msg3 again (lost msg4), which must still pass its MIC. */
     if (ctx->haveReplay && hasMic)
     {
         int cmp = RsnaReplayCmp(&body[KEYDESC_OFF_REPLAY], ctx->replayCounter);
 
-        if (cmp == 0 && ctx->state == RSNA_STATE_COMPLETED && isPairwise)
-        {
-            rsna_u16 replyInfo = (rsna_u16)(ctx->keyDescVer & KEYINFO_VERSION_MASK);
-            rsna_size n;
-            replyInfo |= KEYINFO_KEY_TYPE | KEYINFO_KEY_MIC | KEYINFO_SECURE;
-            n = RsnaBuildReply(ctx, replyInfo, RSNA_NULL, RSNA_NULL, 0,
-                               out, (out != RSNA_NULL) ? *outLen : 0);
-            *outLen = n;
-            ctx->lastError = RSNA_OK;
-            return ctx->state;
-        }
-
-        if (cmp <= 0)
+        if (cmp < 0 || (cmp == 0 && !(isPairwise && ctx->state == RSNA_STATE_COMPLETED)))
         {
             ctx->lastError = RSNA_ERR_REPLAY;
             *outLen = 0;
