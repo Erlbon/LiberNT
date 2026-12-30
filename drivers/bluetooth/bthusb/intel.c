@@ -11,6 +11,9 @@
 #define NDEBUG
 #include <debug.h>
 
+#define INTEL_VARIANT(CnviBt)  (((CnviBt) >> 16) & 0x3f)
+#define INTEL_BLAZAR_U         0x1d    /* the BE201 on Arrow Lake */
+
 typedef struct _BTHUSB_INTEL_VERSION
 {
     ULONG CnviTop;
@@ -19,6 +22,13 @@ typedef struct _BTHUSB_INTEL_VERSION
     UCHAR ImageType;
     UCHAR SecureEngine;
 } BTHUSB_INTEL_VERSION;
+
+BOOLEAN
+BthUsbIntelHasBootloader(USHORT VendorId, USHORT ProductId)
+{
+    /* AX211 and BE201 */
+    return VendorId == 0x8087 && (ProductId == 0x0033 || ProductId == 0x0037);
+}
 
 static ULONG
 BthUsbIntelGet32(const UCHAR *Data)
@@ -79,9 +89,10 @@ BthUsbIntelParseVersion(const UCHAR *Data, ULONG Length, BTHUSB_INTEL_VERSION *V
     if ((Seen & 15) != 15 || (Version->ImageType == 1 && !(Seen & 16)))
         return STATUS_DEVICE_DATA_ERROR;
     if (((Version->CnviBt >> 8) & 0xff) != 0x37 ||
-        (((Version->CnviBt >> 16) & 0x3f) != 0x17 &&
-         ((Version->CnviBt >> 16) & 0x3f) != 0x18 &&
-         ((Version->CnviBt >> 16) & 0x3f) != 0x19) ||
+        (INTEL_VARIANT(Version->CnviBt) != 0x17 &&
+         INTEL_VARIANT(Version->CnviBt) != 0x18 &&
+         INTEL_VARIANT(Version->CnviBt) != 0x19 &&
+         INTEL_VARIANT(Version->CnviBt) != INTEL_BLAZAR_U) ||
         (Version->ImageType != 1 && Version->ImageType != 3) || Version->SecureEngine > 1)
         return STATUS_NOT_SUPPORTED;
     return STATUS_SUCCESS;
@@ -255,6 +266,28 @@ BthUsbIntelSetOperational(PBTHUSB_DEVICE Dev)
     KeReleaseSpinLock(&Dev->Lock, OldIrql);
 }
 
+/* How strongly to drive the line to the radio. The board's maker stores a value when its resistor is not the usual one. */
+static NTSTATUS
+BthUsbIntelSetDriveStrength(PBTHUSB_DEVICE Dev)
+{
+    static const GUID Vendor = {0xe65d8884, 0xd4af, 0x4b20, {0x8d, 0x03, 0x77, 0x2e, 0xcc, 0x3d, 0xa5, 0x31}};
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"UefiCnvCommonDSBR");
+    UCHAR Value[5], Parameters[2] = {0, 0};
+    ULONG Length = sizeof(Value), Strength;
+
+    ASSERT(!Dev->IntelBootloader);
+    if (NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&Name, (LPGUID)&Vendor, Value, &Length, NULL)) && Length == sizeof(Value))
+    {
+        Strength = BthUsbIntelGet32(Value + 1);
+        if (Strength == 0xf1 || Strength == 0xb1)
+        {
+            Parameters[0] = 1;
+            Parameters[1] = (UCHAR)(Strength >> 4);
+        }
+    }
+    return BthUsbHciCommand(Dev, 0xfc0a, Parameters, sizeof(Parameters), NULL, 0, NULL);
+}
+
 NTSTATUS
 BthUsbIntelInitialize(PBTHUSB_DEVICE Dev)
 {
@@ -325,6 +358,11 @@ BthUsbIntelInitialize(PBTHUSB_DEVICE Dev)
     {
         Status = STATUS_DEVICE_NOT_READY;
         goto Done;
+    }
+    if (INTEL_VARIANT(Running.CnviBt) == INTEL_BLAZAR_U)
+    {
+        Status = BthUsbIntelSetDriveStrength(Dev);
+        if (!NT_SUCCESS(Status)) goto Done;
     }
     for (Offset = 0; Offset < DdcLength; Offset += End)
     {
