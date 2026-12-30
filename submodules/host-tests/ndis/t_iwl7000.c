@@ -32,11 +32,10 @@ static LONG Exchange(volatile LONG *Target, LONG Value);
 #define IwlScanHandleNotification DriverScanHandleNotification
 #include "drivers/network/dd/iwl7000/iwl7000_scan.c"
 #undef IwlScanHandleNotification
-/* Only the start sequence of this file is tested: a static entry point leaves the rest out of the program */
-static NTSTATUS NTAPI UnusedDriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
-#define DriverEntry UnusedDriverEntry
 #include "drivers/network/dd/iwl7000/iwl7000.c"
-#undef DriverEntry
+#include "drivers/network/dd/iwl7000/iwl7000_oid.c"
+#define NDIS_NETCX_DRIVER 0x00000010   /* from ndiswdf.h, which does not compile for an NDIS 6.20 miniport */
+#include "ndis_miniport_validation_code.h"
 #undef InterlockedExchange
 #define InterlockedExchange Exchange
 #include "drivers/network/dd/iwl7000/iwl7000_rx.c"
@@ -971,8 +970,68 @@ static VOID TestRates(VOID)
     }
 }
 
+static NDIS_MINIPORT_DRIVER_CHARACTERISTICS Miniport;
+static ULONG SendCompletions;
+
+NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath, NDIS_HANDLE Context,
+                                              PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle)
+{
+    ULONG CopySize;
+    NDIS_STATUS Status = Ndis6ValidateMiniportDriverCharacteristics(Characteristics, &CopySize);
+
+    Miniport = *Characteristics;
+    return Status == NDIS_STATUS_SUCCESS ? Ndis6ValidateMiniportDriverEntryPoints(Characteristics, FALSE) : Status;
+}
+
+VOID NTAPI NdisMSendNetBufferListsComplete(NDIS_HANDLE Adapter, PNET_BUFFER_LIST NetBufferLists, ULONG Flags)
+{
+    SendCompletions++;
+}
+
+static VOID TestRegistration(VOID)
+{
+    NTSTATUS Status = DriverEntry(NULL, NULL);
+
+    HOST_CHECK_MSG(Status == NDIS_STATUS_SUCCESS, "NDIS refuses the driver with %#x", (unsigned)Status);
+}
+
+/* NDIS halts the adapter after the notification; until then sends and requests get NDIS_STATUS_NOT_ACCEPTED */
+static VOID TestSurpriseRemoval(VOID)
+{
+    NET_DEVICE_PNP_EVENT Event = { .DevicePnPEvent = NdisDevicePnPEventPowerProfileChanged };
+    NDIS_HARDWARE_STATUS HardwareStatus;
+    NDIS_OID_REQUEST Request = { .RequestType = NdisRequestQueryInformation };
+    NET_BUFFER_LIST Lists[2];
+
+    if (!Miniport.DevicePnPEventNotifyHandler || !Miniport.CancelSendHandler)
+        return;
+
+    NewCard(HW_REV_7265D);
+    Request.DATA.QUERY_INFORMATION.Oid = OID_GEN_HARDWARE_STATUS;
+    Request.DATA.QUERY_INFORMATION.InformationBuffer = &HardwareStatus;
+    Request.DATA.QUERY_INFORMATION.InformationBufferLength = sizeof(HardwareStatus);
+    memset(Lists, 0, sizeof(Lists));
+    NET_BUFFER_LIST_NEXT_NBL(&Lists[0]) = &Lists[1];
+
+    Miniport.DevicePnPEventNotifyHandler(&Dev, &Event);
+    HOST_CHECK(Miniport.OidRequestHandler(&Dev, &Request) == NDIS_STATUS_SUCCESS);
+    Miniport.SendNetBufferListsHandler(&Dev, Lists, 0, 0);
+    HOST_CHECK(SendCompletions == 1 && NET_BUFFER_LIST_STATUS(&Lists[0]) == NDIS_STATUS_SUCCESS);
+    Miniport.CancelSendHandler(&Dev, NULL);
+    HOST_CHECK(SendCompletions == 1);
+
+    Event.DevicePnPEvent = NdisDevicePnPEventSurpriseRemoved;
+    Miniport.DevicePnPEventNotifyHandler(&Dev, &Event);
+    HOST_CHECK(Miniport.OidRequestHandler(&Dev, &Request) == NDIS_STATUS_NOT_ACCEPTED);
+    Miniport.SendNetBufferListsHandler(&Dev, Lists, 0, 0);
+    HOST_CHECK(SendCompletions == 2 && NET_BUFFER_LIST_STATUS(&Lists[0]) == NDIS_STATUS_NOT_ACCEPTED &&
+               NET_BUFFER_LIST_STATUS(&Lists[1]) == NDIS_STATUS_NOT_ACCEPTED);
+}
+
 int main(void)
 {
+    TestRegistration();
+    TestSurpriseRemoval();
     TestParser();
     TestIdentify();
     TestStart9260();
