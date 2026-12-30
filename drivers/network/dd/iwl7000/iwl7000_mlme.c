@@ -1000,6 +1000,28 @@ typedef struct _IWL_RX_NBL_CONTEXT
     PMDL Mdl;
 } IWL_RX_NBL_CONTEXT;
 
+/*
+ * CCMP replay protection, which the firmware leaves to the driver: the packet number of a decrypted frame
+ * has to be above the last one of its key and priority. The parts of an A-MSDU share it. Frame still has
+ * its CCMP header.
+ */
+static
+BOOLEAN
+IwlRxNewPn(IWL_DEVICE *Dev, const UCHAR *Frame)
+{
+    BOOLEAN Qos = (Frame[0] & 0xFC) == IWL_FC_QOS_DATA;
+    const UCHAR *Ccmp = Frame + IWL_HDR_SIZE_NONQOS + (Qos ? 2 : 0);
+    ULONG Key = (Frame[4] & 1) ? Ccmp[3] >> 6 : IWL_RX_PN_PAIRWISE;
+    ULONGLONG *Last = &Dev->RxPn[Key][Qos ? Frame[24] & 0x0F : IWL_RX_PN_PRIORITIES - 1];
+    ULONGLONG Pn = Ccmp[0] | (ULONG)Ccmp[1] << 8 | (ULONGLONG)IwlGet32(Ccmp + 4) << 16;
+
+    Pn = Pn << 8 | Dev->RxAmsduPart;
+    if (Pn <= *Last)
+        return FALSE;
+    *Last = Pn;
+    return TRUE;
+}
+
 VOID
 IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
 {
@@ -1018,6 +1040,8 @@ IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
         return;
     }
     Verdict = IwlBuildDataRx(Buffer, Frame, Length, Status, Dev->MacAddress, Dev->ConnBssid, Dev->ConnSecure, &OutLength);
+    if (Verdict == IWL_RX_DATA_OK && (Frame[1] & 0x40) && !IwlRxNewPn(Dev, Frame))
+        Verdict = IWL_RX_DATA_REPLAY;
     if (Verdict == IWL_RX_DATA_OK)
     {
         Mdl = NdisAllocateMdl(Dev->AdapterHandle, Buffer, OutLength);
@@ -1136,13 +1160,21 @@ IwlMlmeProcess(IWL_DEVICE *Dev)
     if (InterlockedExchange(&Dev->KeyPending, 0))
     {
         Dev->KeyStatus = Dev->MlmeState == IWL_MLME_CONNECTED ? IwlSetStaKey(Dev, &Dev->KeyRequest) : NDIS_STATUS_INVALID_STATE;
-        if (Dev->KeyStatus == NDIS_STATUS_SUCCESS && !Dev->KeyRequest.Group)
+        if (Dev->KeyStatus == NDIS_STATUS_SUCCESS)
         {
-            NdisAcquireSpinLock(&Dev->Tx.BssLock);
-            RtlCopyMemory(Dev->PtkKey, Dev->KeyRequest.Key, sizeof(Dev->PtkKey));
-            Dev->PtkPn = 0;
-            InterlockedExchange(&Dev->PairwiseKey, 1);
-            NdisReleaseSpinLock(&Dev->Tx.BssLock);
+            ULONG Slot = Dev->KeyRequest.Group ? Dev->KeyRequest.KeyId : IWL_RX_PN_PAIRWISE, i;
+
+            /* Only now: the frames of the old key arrived before the firmware's answer */
+            for (i = 0; i < IWL_RX_PN_PRIORITIES; i++)
+                Dev->RxPn[Slot][i] = Dev->KeyRequest.Group ? Dev->KeyRequest.Rsc << 8 | 0xFF : 0;
+            if (!Dev->KeyRequest.Group)
+            {
+                NdisAcquireSpinLock(&Dev->Tx.BssLock);
+                RtlCopyMemory(Dev->PtkKey, Dev->KeyRequest.Key, sizeof(Dev->PtkKey));
+                Dev->PtkPn = 0;
+                InterlockedExchange(&Dev->PairwiseKey, 1);
+                NdisReleaseSpinLock(&Dev->Tx.BssLock);
+            }
         }
         KeSetEvent(&Dev->KeyDone, IO_NETWORK_INCREMENT, FALSE);
     }

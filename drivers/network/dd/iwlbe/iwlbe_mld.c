@@ -1375,6 +1375,15 @@ IwlBeSequenceLess(ULONG A, ULONG B)
     return ((A - B) & 0xFFF) > 0x800;
 }
 
+/* A frame for iwl7000's code, with its place in an A-MSDU where the 7000 family's messages have their number */
+static
+VOID
+IwlBeDeliver(IWLBE_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
+{
+    Dev->Wlan.RxAmsduPart = Packet[6];
+    IwlScanHandleNotification(&Dev->Wlan, Packet, Length);
+}
+
 /* iwl_mld_reorder_release_frames: the system gets what is held before End */
 static
 VOID
@@ -1389,11 +1398,24 @@ IwlBeReleaseFrames(IWLBE_DEVICE *Dev, IWLBE_SESSION *Session, ULONG End)
             ASSERT(Session->Stored > 0);
             Session->Held[Session->Head % Session->Size] = Held->Next;
             Session->Stored--;
-            IwlScanHandleNotification(&Dev->Wlan, Held->Packet, Held->Length);
+            IwlBeDeliver(Dev, Held->Packet, Held->Length);
             ExFreePoolWithTag(Held, IWLBE_TAG);
         }
     }
     Session->Head = End;
+}
+
+static
+VOID
+IwlBeReleaseAll(IWLBE_DEVICE *Dev)
+{
+    IWLBE_SESSION *Session;
+
+    for (Session = Dev->Sessions; Session < Dev->Sessions + IWLBE_TIDS; Session++)
+    {
+        if (Session->Active)
+            IwlBeReleaseFrames(Dev, Session, (Session->Head + Session->Size) & 0xFFF);
+    }
 }
 
 /* The answer to IwlBeChangeSession, before any frame that the firmware sent after it */
@@ -1603,6 +1625,7 @@ IwlBeHandleFrame(IWLBE_DEVICE *Dev, const UCHAR *Descriptor, ULONG Length)
 
     /* iwl_mld_is_dup: a repeated frame, of which our acknowledgement was lost */
     Qos = (Frame[0] & 0xFC) == IWL_FC_QOS_DATA;
+    Part = (Descriptor[3] & RX_AMSDU) ? Descriptor[4] & 0x7F : 0;
     if (((Frame[0] & 0xFC) == IWL_FC_DATA || Qos) && !(Frame[4] & 1))
     {
         Unicast = TRUE;
@@ -1611,7 +1634,6 @@ IwlBeHandleFrame(IWLBE_DEVICE *Dev, const UCHAR *Descriptor, ULONG Length)
         if (Qos && Tid >= IWLBE_TIDS)
             return;
         Sequence = IwlGet16(Frame + 22);
-        Part = (Descriptor[3] & RX_AMSDU) ? Descriptor[4] & 0x7F : 0;
         if ((Frame[1] & FC1_RETRY) && Sequence == Dev->RxLastSequence[Tid] && Part <= Dev->RxLastPart[Tid])
             return;
         Dev->RxLastSequence[Tid] = Sequence;
@@ -1627,6 +1649,7 @@ IwlBeHandleFrame(IWLBE_DEVICE *Dev, const UCHAR *Descriptor, ULONG Length)
     ASSERT(8 + 4 + Total + 4 <= sizeof(Dev->RxPacket));
     RtlZeroMemory(Packet, 12);
     Packet[4] = NTFY_FRAME;
+    Packet[6] = (UCHAR)Part;
     IwlPut16(Packet + 8, Total);
     RtlCopyMemory(Packet + 12, Frame, Header + Crypt);
     if (Qos && (Descriptor[3] & RX_AMSDU))
@@ -1635,7 +1658,7 @@ IwlBeHandleFrame(IWLBE_DEVICE *Dev, const UCHAR *Descriptor, ULONG Length)
     RtlZeroMemory(Packet + 12 + Size, Total - Size);
     IwlPut32(Packet + 12 + Total, Status);
     if (!Qos || !Unicast || IwlBeReorder(Dev, Descriptor, Tid, Packet, 8 + 4 + Total + 4))
-        IwlScanHandleNotification(&Dev->Wlan, Packet, 8 + 4 + Total + 4);
+        IwlBeDeliver(Dev, Packet, 8 + 4 + Total + 4);
 }
 
 /* A session protection that started or ended, told as iwl7000's time event */
@@ -1679,6 +1702,9 @@ IwlBeHandlePacket(IWLBE_DEVICE *Dev, const UCHAR *Packet, ULONG Length)
         RtlCopyMemory(Dev->Response, Payload, Dev->ResponseLength);
         if (Id == CMD_BLOCK_ACK)
             IwlBeSessionChanged(Dev, Payload, Length);
+        /* What still waits came with the old pairwise key, and has to be counted as its frames */
+        if (Id == CMD_KEY && !(Dev->CommandBuffer[IWLBE_COMMAND_HEADER + 12] & KEY_GROUP))
+            IwlBeReleaseAll(Dev);
         InterlockedExchange(&Dev->CommandDone, 1);
         return;
     }

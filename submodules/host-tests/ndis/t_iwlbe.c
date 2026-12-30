@@ -1126,9 +1126,12 @@ static BOOLEAN Connect(VOID)
     return Device->Wlan.MlmeState == IWL_MLME_CONNECTED;
 }
 
+static ULONGLONG KeyRsc;    /* up to which packet number the next group key was used before */
+
 static NDIS_STATUS SetKey(BOOLEAN Group, UCHAR KeyId)
 {
     memset(&Device->Wlan.KeyRequest, 0x5A, sizeof(Device->Wlan.KeyRequest));
+    Device->Wlan.KeyRequest.Rsc = KeyRsc;
     Device->Wlan.KeyRequest.Send = TRUE;
     Device->Wlan.KeyRequest.Group = Group;
     Device->Wlan.KeyRequest.KeyId = KeyId;
@@ -1171,22 +1174,38 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     return NET_BUFFER_LIST_STATUS(&Memory.List);
 }
 
-/* A data frame of the access point: Kind 0 in the clear, 1 encrypted, 2 encrypted with QoS, so with padding behind its header */
-static VOID ReceiveData(ULONG Kind, USHORT Sequence, BOOLEAN Retry, ULONG Status, BOOLEAN Eapol)
+/* The CCMP header of a frame with this packet number */
+static VOID PutCcmp(PUCHAR Header, ULONG Pn, UCHAR KeyId)
+{
+    memset(Header, 0, 8);
+    Header[0] = (UCHAR)Pn;
+    Header[1] = (UCHAR)(Pn >> 8);
+    Header[3] = (UCHAR)(0x20 | KeyId << 6);
+    IwlPut32(Header + 4, Pn >> 16);
+}
+
+/*
+ * A data frame of the access point: Kind 0 in the clear, 1 encrypted, 2 encrypted with QoS, so with padding behind
+ * its header, 3 encrypted for everyone with the group key 1
+ */
+static VOID ReceivePn(ULONG Kind, USHORT Sequence, ULONG Pn, BOOLEAN Retry, ULONG Status, BOOLEAN Eapol)
 {
     UCHAR Frame[200] = {0}, *End = Frame + 24;
     ULONG i;
 
     Frame[0] = Kind == 2 ? 0x88 : 0x08;
     Frame[1] = (UCHAR)(0x02 | (Kind ? 0x40 : 0) | (Retry ? 0x08 : 0));
-    memcpy(Frame + 4, Own, 6);
+    memcpy(Frame + 4, Kind == 3 ? (const UCHAR *)"\xFF\xFF\xFF\xFF\xFF\xFF" : Own, 6);
     memcpy(Frame + 10, Bssid, 6);
     memcpy(Frame + 16, "\x02\x99\x99\x99\x99\x99", 6);
     IwlPut16(Frame + 22, Sequence << 4);
     if (Kind == 2)
         End += 2;
     if (Kind)
+    {
+        PutCcmp(End, Pn, Kind == 3);
         End += 8;
+    }
     if (Kind == 2)
         End = mempcpy(End, "\xDD\xDD", 2);
     End = mempcpy(End, IwlEapolSnap, 8);
@@ -1197,6 +1216,12 @@ static VOID ReceiveData(ULONG Kind, USHORT Sequence, BOOLEAN Retry, ULONG Status
     End = mempcpy(End, "\xCC\xCC\xCC\xCC", 4);
     ReceiveFrame(Frame, (ULONG)(End - Frame), (UCHAR)Card.Channel, Status, 2 << 4, Kind == 2 ? 0x20 : 0);
     Interrupt();
+}
+
+/* ... as the access point numbers them when no one else interferes */
+static VOID ReceiveData(ULONG Kind, USHORT Sequence, BOOLEAN Retry, ULONG Status, BOOLEAN Eapol)
+{
+    ReceivePn(Kind, Sequence, Sequence + 1, Retry, Status, Eapol);
 }
 
 static VOID CheckReceived(ULONG Frames)
@@ -1521,6 +1546,8 @@ static VOID TestSpeeds(VOID)
     Halt();
 }
 
+static ULONG BundlePn;      /* of the next bundled frame, 0: after its sequence number */
+
 /* A frame of the session for Tid. Part is its place in an A-MSDU, with 0x80 on the last. Again: sent again. */
 static VOID Bundled(ULONG Tid, ULONG Sequence, ULONG Next, ULONG Status, ULONG Old, UCHAR Part, CHAR Mark, BOOLEAN Again)
 {
@@ -1531,6 +1558,7 @@ static VOID Bundled(ULONG Tid, ULONG Sequence, ULONG Next, ULONG Status, ULONG O
     memcpy(Frame + 16, "\x02\x99\x99\x99\x99\x99", 6);
     IwlPut16(Frame + 22, Sequence << 4);
     Frame[24] = (UCHAR)(Tid | (Part ? 0x80 : 0));
+    PutCcmp(Frame + 26, BundlePn ? BundlePn : ((Sequence + 16) & 0xFFF) + 1, 0);
     memcpy(Frame + 36, IwlEapolSnap, 8);
     Frame[42] = 0x08, Frame[43] = 0;
     Frame[44] = Mark;
@@ -1662,6 +1690,10 @@ static VOID TestBundles(VOID)
     Bundled(0, 109, 109, 0, 0, 1, 'j', FALSE);
     Bundled(0, 109, 110, 0, 0, 0x82, 'k', FALSE);
     CheckOrder("jk");
+    /* The same A-MSDU played again, its parts all under the packet number that was used */
+    Bundled(0, 109, 110, 0, 0, 1, 'x', FALSE);
+    Bundled(0, 109, 110, 0, 0, 0x82, 'x', FALSE);
+    CheckOrder("");
     Bundled(0, 111, 110, 0, 0, 1, 'm', FALSE);
     Bundled(0, 111, 110, 0, 0, 0x82, 'n', FALSE);
     CheckOrder("");
@@ -1731,6 +1763,70 @@ static VOID TestBundles(VOID)
     HOST_CHECK(Device->Failed);
     RunThread();
     HOST_CHECK(Device->Wlan.MlmeState == IWL_MLME_IDLE);
+    Halt();
+}
+
+/* CCMP replay protection, which the firmware leaves to the driver */
+static VOID TestReplay(VOID)
+{
+    /* The receive counter of a key as Windows hands it over, read in either byte order */
+    static const UCHAR Counters[2][6] = { { 1, 2 }, { 0, 0, 0, 0, 2, 1 } };
+    ULONG i;
+
+    for (i = 0; i < 2; i++)
+    {
+        union { DOT11_CIPHER_DEFAULT_KEY_VALUE Value; UCHAR Bytes[80]; } Buffer = {0};
+        ULONG Offset = FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE, ucKey);
+        PUCHAR Key = Buffer.Bytes + Offset;
+        IWL_KEY_REQUEST Request;
+
+        Buffer.Value.uKeyIndex = 2;
+        Buffer.Value.AlgorithmId = DOT11_CIPHER_ALGO_CCMP;
+        Buffer.Value.usKeyLength = 12 + 16;
+        memcpy(Key, Counters[i], 6);
+        Key[8] = 16;
+        HOST_CHECK(IwlDecodeKey(OID_DOT11_CIPHER_DEFAULT_KEY, &Buffer, Offset + 12 + 16, Bssid, &Request) == NDIS_STATUS_SUCCESS);
+        HOST_CHECK(Request.Send && Request.Group && Request.KeyId == 2 && Request.Rsc == 0x0201);
+    }
+
+    NewCard();
+    OfferAll();
+    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS && SetKey(TRUE, 1) == NDIS_STATUS_SUCCESS);
+    ReceivePn(1, 10, 100, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(1);
+    /* Played again under a sequence number of its own, which CCMP does not protect, or older still */
+    ReceivePn(1, 11, 100, FALSE, ENCRYPTED, FALSE);
+    ReceivePn(1, 12, 99, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(1);
+    /* Each priority and each group key counts on its own */
+    ReceivePn(2, 13, 50, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(2);
+    ReceivePn(3, 14, 50, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(3);
+    ReceivePn(3, 15, 50, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(3);
+    /* A group key that was in use before we came is new only past its receive counter */
+    KeyRsc = 200;
+    HOST_CHECK(SetKey(TRUE, 1) == NDIS_STATUS_SUCCESS);
+    KeyRsc = 0;
+    ReceivePn(3, 16, 200, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(3);
+    ReceivePn(3, 17, 201, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(4);
+
+    /* A new pairwise key starts again, also with frames of the old one still waiting for a lost one */
+    AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
+    Ordered = 0;
+    Bundled(0, 102, 100, 0, 0, 0, 'c', FALSE);
+    CheckOrder("");
+    HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    CheckOrder("c");
+    BundlePn = 1;
+    Bundled(0, 103, 104, 0, 0, 0, 'd', FALSE);
+    CheckOrder("d");
+    BundlePn = 0;
+    ReceivePn(1, 18, 2, FALSE, ENCRYPTED, FALSE);
+    HOST_CHECK(ReceivedLength == 24 + 8 + 50 && Received[32] == 1);
     Halt();
 }
 
@@ -1974,6 +2070,7 @@ int main(void)
     TestConnection(6, FALSE, TRUE);
     TestSpeeds();
     TestBundles();
+    TestReplay();
     TestLoss();
     TestFailures();
     TestDamagedFile();

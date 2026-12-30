@@ -488,6 +488,7 @@ typedef struct _IWL_KEY_REQUEST
     BOOLEAN Group;
     UCHAR KeyId;
     UCHAR Key[16];
+    ULONGLONG Rsc;                      /* the packet number up to which a group key's frames are old */
 } IWL_KEY_REQUEST;
 
 /* The pairwise key of a data frame the firmware encrypts: the host puts the CCMP header with Pn in the frame, the key goes in the Tx command */
@@ -508,7 +509,11 @@ typedef struct _IWL_TX_CRYPTO
 #define IWL_RX_DATA_CLEAR       6   /* unprotected, other than EAPOL, on a secured network */
 #define IWL_RX_DATA_SHORT       7
 #define IWL_RX_DATA_NO_NBL      8   /* no memory or the pool is empty */
-#define IWL_RX_DATA_KINDS       9
+#define IWL_RX_DATA_REPLAY      9   /* decrypted, with a packet number that was used before */
+#define IWL_RX_DATA_KINDS       10
+
+#define IWL_RX_PN_PAIRWISE      4   /* behind the four group keys */
+#define IWL_RX_PN_PRIORITIES    17  /* the TIDs, and frames without QoS */
 
 #define IWL_RX_NBL_CONTEXT_SIZE    (2 * sizeof(PVOID))     /* IWL_RX_NBL_CONTEXT of iwl7000_mlme.c */
 
@@ -598,6 +603,8 @@ typedef struct _IWL_DEVICE
     BOOLEAN ConnSecure;                 /* the connection is WPA2-PSK: data waits for the pairwise key */
     UCHAR PtkKey[16];                   /* the pairwise key and its last packet number, under Tx.BssLock; wiped when the connection ends */
     ULONGLONG PtkPn;
+    ULONGLONG RxPn[IWL_RX_PN_PAIRWISE + 1][IWL_RX_PN_PRIORITIES];  /* last received packet number << 8 | A-MSDU part */
+    UCHAR RxAmsduPart;                  /* of the frame being received, 0 outside an A-MSDU; only the BE201 splits them */
 } IWL_DEVICE;
 
 #define IWL_MLME_IDLE       0
