@@ -38,7 +38,8 @@ typedef struct _NWIFI_SUPPLICANT
     UCHAR     RandomPool[NWIFI_RANDOM_POOL];
     ULONG     RandomAvailable;
     BOOLEAN   RefillQueued;
-    ULONG     InstalledGroupSerial;
+    ULONG     InstalledGtkSerial;
+    ULONG     InstalledIgtkSerial;
     BOOLEAN   GroupInstallQueued;
     BOOLEAN   SaePending;
     BOOLEAN   SaeH2e;
@@ -374,7 +375,8 @@ NwifiInstallGroupKey(
     _In_ DOT11_CIPHER_ALGORITHM Algorithm,
     _In_ UCHAR KeyId,
     _In_reads_bytes_(KeyLength) PUCHAR Key,
-    _In_ ULONG KeyLength)
+    _In_ ULONG KeyLength,
+    _In_reads_bytes_opt_(6) const UCHAR *Rsc)
 {
     PDOT11_CIPHER_DEFAULT_KEY_VALUE Value;
     UCHAR EncodedKey[64];
@@ -392,6 +394,16 @@ NwifiInstallGroupKey(
     if (Status != NDIS_STATUS_SUCCESS)
     {
         return Status;
+    }
+
+    if (Rsc != NULL)
+    {
+        C_ASSERT(FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ucIV48Counter) == 0);
+        C_ASSERT(FIELD_OFFSET(DOT11_KEY_ALGO_TKIP_MIC, ucIV48Counter) == 0);
+        C_ASSERT(RTL_FIELD_SIZE(DOT11_KEY_ALGO_CCMP, ucIV48Counter) == RSNA_RSC_LEN);
+        ASSERT(Algorithm == DOT11_CIPHER_ALGO_CCMP || Algorithm == DOT11_CIPHER_ALGO_TKIP);
+        /* The byte order of ucIV48Counter is undocumented: PN0 first, as cyw43455 reads it */
+        RtlCopyMemory(EncodedKey, Rsc, RSNA_RSC_LEN);
     }
 
     ValueSize = FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE, ucKey) + EncodedLength;
@@ -680,7 +692,8 @@ NwifiSupplicantStart(
     RsnaSaeClear(&Sup->Sae);
     Sup->KeysInstalled = FALSE;
     Sup->InstallQueued = 0;
-    Sup->InstalledGroupSerial = 0;
+    Sup->InstalledGtkSerial = 0;
+    Sup->InstalledIgtkSerial = 0;
     Sup->GroupInstallQueued = FALSE;
     NdisReleaseSpinLock(&Msm->Lock);
 
@@ -1185,7 +1198,8 @@ NwifiSupplicantResetSession(
         Sup->Generation++;
         Sup->KeysInstalled = FALSE;
         Sup->InstallQueued = 0;
-        Sup->InstalledGroupSerial = 0;
+        Sup->InstalledGtkSerial = 0;
+        Sup->InstalledIgtkSerial = 0;
         Sup->GroupInstallQueued = FALSE;
     }
     NdisReleaseSpinLock(&Msm->Lock);
@@ -1348,7 +1362,7 @@ NwifiSupplicantInstallKeysWorker(
     if (Status == NDIS_STATUS_SUCCESS && Keys.gtkLen != 0)
     {
         Status = NwifiInstallGroupKey(Adapter, NwifiGroupCipherFromKeys(&Keys), Keys.gtkKeyId,
-                                      (PUCHAR)Keys.gtk, (ULONG)Keys.gtkLen);
+                                      (PUCHAR)Keys.gtk, (ULONG)Keys.gtkLen, Keys.gtkRsc);
     }
     if (Status == NDIS_STATUS_SUCCESS && Keys.igtkLen != 0)
     {
@@ -1382,7 +1396,8 @@ NwifiSupplicantInstallKeysWorker(
     }
     Sup->KeysInstalled = TRUE;
     Sup->InstallQueued = 0;
-    Sup->InstalledGroupSerial = Keys.groupSerial;
+    Sup->InstalledGtkSerial = Keys.gtkSerial;
+    Sup->InstalledIgtkSerial = Keys.igtkSerial;
     NdisReleaseSpinLock(&Msm->Lock);
 
     NwifiMsmLinkUp(Msm, TRUE);
@@ -1407,7 +1422,9 @@ NwifiSupplicantInstallGroupKeysWorker(
     PNWIFI_MSM Msm;
     PNWIFI_SUPPLICANT Sup;
     RSNA_KEYS Keys;
-    NDIS_STATUS Status;
+    BOOLEAN NewGtk;
+    BOOLEAN NewIgtk;
+    NDIS_STATUS Status = NDIS_STATUS_SUCCESS;
 
     if (Context == NULL || Context->Msm == NULL)
         return;
@@ -1425,19 +1442,31 @@ NwifiSupplicantInstallGroupKeysWorker(
         NdisReleaseSpinLock(&Msm->Lock);
         goto Exit;
     }
+    ASSERT(Sup->GroupInstallQueued);
+    NewGtk = Keys.gtkSerial != Sup->InstalledGtkSerial;
+    NewIgtk = Keys.igtkSerial != Sup->InstalledIgtkSerial;
     NdisReleaseSpinLock(&Msm->Lock);
 
-    Status = NwifiInstallGroupKey(Msm->Adapter, NwifiGroupCipherFromKeys(&Keys), Keys.gtkKeyId,
-                                  (PUCHAR)Keys.gtk, (ULONG)Keys.gtkLen);
-    if (Status == NDIS_STATUS_SUCCESS && Keys.igtkLen != 0)
+    if (NewGtk)
+    {
+        Status = NwifiInstallGroupKey(Msm->Adapter, NwifiGroupCipherFromKeys(&Keys), Keys.gtkKeyId,
+                                      (PUCHAR)Keys.gtk, (ULONG)Keys.gtkLen, Keys.gtkRsc);
+    }
+    if (Status == NDIS_STATUS_SUCCESS && NewIgtk)
+    {
+        ASSERT(Keys.igtkLen != 0);
         NwifiInstallIgtk(Msm->Adapter, &Keys);
+    }
 
     NdisAcquireSpinLock(&Msm->Lock);
     Sup = Msm->Supplicant;
     if (Sup != NULL && Sup->Generation == Context->Generation)
     {
         if (Status == NDIS_STATUS_SUCCESS)
-            Sup->InstalledGroupSerial = Keys.groupSerial;
+        {
+            Sup->InstalledGtkSerial = Keys.gtkSerial;
+            Sup->InstalledIgtkSerial = Keys.igtkSerial;
+        }
         Sup->GroupInstallQueued = FALSE;
     }
     NdisReleaseSpinLock(&Msm->Lock);
@@ -1551,7 +1580,8 @@ NwifiSupplicantRxEapol(
     }
     if (NewState == RSNA_STATE_COMPLETED && Sup->KeysInstalled &&
         !Sup->GroupInstallQueued &&
-        Sup->Ctx.keys.groupSerial != Sup->InstalledGroupSerial)
+        (Sup->Ctx.keys.gtkSerial != Sup->InstalledGtkSerial ||
+         Sup->Ctx.keys.igtkSerial != Sup->InstalledIgtkSerial))
     {
         Sup->GroupInstallQueued = TRUE;
         Generation = Sup->Generation;
