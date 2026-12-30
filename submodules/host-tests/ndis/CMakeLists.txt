@@ -35,6 +35,13 @@ host_c_test(NAME ndis.wdi_connection_settings SOURCE t_wdi_connection_settings.c
 host_c_test(NAME ndis.e1000_rx_return SOURCE t_e1000_rx_return.c COMPONENT e1000e)
 host_c_test(NAME ndis.iwl7000_bringup SOURCE t_iwl7000.c COMPONENT iwl7000 DEFINES "SOURCE_ROOT=\"${REACTOS_HOST_SOURCE_ROOT}\"")
 host_c_test(NAME ndis.iwlbe_bringup SOURCE t_iwlbe.c COMPONENT iwlbe DEFINES "SOURCE_ROOT=\"${REACTOS_HOST_SOURCE_ROOT}\"")
+
+host_extract(${CMAKE_CURRENT_BINARY_DIR}/rsna_ap_frame.h SOURCE ${REACTOS_HOST_SOURCE_ROOT}/sdk/lib/drivers/rsna_supplicant/test_rsna.c
+    FUNCTIONS ApBuildKeyFrame)
+file(GLOB RSNA_SOURCES CONFIGURE_DEPENDS ${REACTOS_HOST_SOURCE_ROOT}/sdk/lib/drivers/rsna_supplicant/rsna_*.c)
+host_c_test(NAME ndis.nwifi_group_key SOURCE t_nwifi_group_key.c COMPONENT nwifi INCLUDES ${CMAKE_CURRENT_BINARY_DIR}
+    SOURCES ${RSNA_SOURCES} ${CMAKE_CURRENT_BINARY_DIR}/rsna_ap_frame.h)
+
 enable_language(CXX)
 host_c_test(NAME ndis.netcx_address_type SOURCE t_netcx_address_type.cpp COMPONENT netadaptercx DEFINES __nullptr=nullptr)
 host_c_test(NAME ndis.wificx_task_completion SOURCE t_wificx_task_completion.cpp COMPONENT wificx DEFINES __nullptr=nullptr)

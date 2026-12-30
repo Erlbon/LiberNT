@@ -459,7 +459,7 @@ static void RsnaComputeMic(int keyDescVer, int akm, const rsna_u8 *kck,
  * ctx->keys:
  *   0xDD len 00-0F-AC 01 <keyid+tx byte> <reserved> <GTK...>
  */
-static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
+static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx, const rsna_u8 *rsc,
                                   const rsna_u8 *kd, rsna_size kdLen)
 {
     rsna_size pos = 0;
@@ -491,21 +491,30 @@ static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
             if (kdeType == KDE_TYPE_GTK && kdeDataLen >= GTK_KDE_HDR_LEN)
             {
                 rsna_size gtkLen = kdeDataLen - GTK_KDE_HDR_LEN;
+                rsna_u8 keyId = (rsna_u8)(kdeData[GTK_KDE_OFF_KEYID] & 0x03);
                 if (gtkLen == 0 || gtkLen > RSNA_GTK_MAX_LEN)
                     return RSNA_ERR_NO_GTK;
 
-                ctx->keys.gtkKeyId = (rsna_u8)(kdeData[GTK_KDE_OFF_KEYID] & 0x03);
+                if (keyId != ctx->keys.gtkKeyId || gtkLen != ctx->keys.gtkLen ||
+                    RsnaMemcmp(kdeData + GTK_KDE_OFF_GTK, ctx->keys.gtk, gtkLen) != 0)
+                    ctx->keys.gtkSerial++;
+                ctx->keys.gtkKeyId = keyId;
                 RsnaMemcpy(ctx->keys.gtk, kdeData + GTK_KDE_OFF_GTK, gtkLen);
                 ctx->keys.gtkLen = gtkLen;
+                RsnaMemcpy(ctx->keys.gtkRsc, rsc, RSNA_RSC_LEN);
                 haveGtk = 1;
             }
             else if (kdeType == KDE_TYPE_IGTK && kdeDataLen > 2 + RSNA_IPN_LEN)
             {
                 rsna_size igtkLen = kdeDataLen - 2 - RSNA_IPN_LEN;
+                rsna_u16 keyId = (rsna_u16)(kdeData[0] | (kdeData[1] << 8));
                 if (igtkLen > RSNA_IGTK_MAX_LEN)
                     return RSNA_ERR_MALFORMED;
 
-                ctx->keys.igtkKeyId = (rsna_u16)(kdeData[0] | (kdeData[1] << 8));
+                if (keyId != ctx->keys.igtkKeyId || igtkLen != ctx->keys.igtkLen ||
+                    RsnaMemcmp(kdeData + 2 + RSNA_IPN_LEN, ctx->keys.igtk, igtkLen) != 0)
+                    ctx->keys.igtkSerial++;
+                ctx->keys.igtkKeyId = keyId;
                 RsnaMemcpy(ctx->keys.igtkIpn, kdeData + 2, RSNA_IPN_LEN);
                 RsnaMemcpy(ctx->keys.igtk, kdeData + 2 + RSNA_IPN_LEN, igtkLen);
                 ctx->keys.igtkLen = igtkLen;
@@ -517,7 +526,6 @@ static RSNA_STATUS RsnaExtractGtk(RSNA_CTX *ctx,
 
     if (!haveGtk)
         return RSNA_ERR_NO_GTK;
-    ctx->keys.groupSerial++;
     return RSNA_OK;
 }
 
@@ -829,7 +837,7 @@ static RSNA_STATE RsnaHandleMsg3(RSNA_CTX *ctx,
         plainLen = kdLen;
     }
 
-    st = RsnaExtractGtk(ctx, plainKd, plainLen);
+    st = RsnaExtractGtk(ctx, &body[KEYDESC_OFF_RSC], plainKd, plainLen);
     if (st != RSNA_OK)
     {
         ctx->lastError = st;
@@ -930,7 +938,7 @@ static RSNA_STATE RsnaHandleGroupMsg1(RSNA_CTX *ctx,
 
     RsnaMemcpy(&saved, &ctx->keys, sizeof(saved));
     if (st == RSNA_OK)
-        st = RsnaExtractGtk(ctx, plainKd, plainLen);
+        st = RsnaExtractGtk(ctx, &body[KEYDESC_OFF_RSC], plainKd, plainLen);
     RsnaMemset(plainKd, 0, sizeof(plainKd));
     if (st != RSNA_OK)
     {
