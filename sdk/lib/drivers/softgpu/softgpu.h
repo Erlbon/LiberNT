@@ -167,6 +167,7 @@ typedef struct _SOFTGPU_DISPLAY_MODE
     ULONG Width;
     ULONG Height;
     ULONG Pitch;
+    ULONG Refresh; /* frames per 1000 seconds, 0 for the default of 60 Hz */
     ULONG PlatformMode;
     SIZE_T AllocationSlabSize;
 } SOFTGPU_DISPLAY_MODE, *PSOFTGPU_DISPLAY_MODE;
@@ -1069,6 +1070,22 @@ SoftGpuVsyncTimerCallback(
 VOID
 SoftGpuVsyncTimerUpdateLocked(
     _Inout_ PSOFTGPU_DEVICE Device);
+
+VOID
+SoftGpuVsyncTimerModeChanged(
+    _Inout_ PSOFTGPU_DEVICE Device);
+
+#define SOFTGPU_DEFAULT_REFRESH 60000UL
+
+static __inline ULONG
+SoftGpuModeRefresh(
+    _In_ PSOFTGPU_DEVICE Device,
+    _In_ ULONG Index)
+{
+    if (Device->ModeCount == 0 || Device->Modes[Index].Refresh == 0)
+        return SOFTGPU_DEFAULT_REFRESH;
+    return Device->Modes[Index].Refresh;
+}
 
 NTSTATUS
 APIENTRY

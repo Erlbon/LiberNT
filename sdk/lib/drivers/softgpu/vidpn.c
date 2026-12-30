@@ -629,6 +629,8 @@ SoftGpuUpdateTargetModeSet(
     CONST D3DKMDT_VIDPN_TARGET_MODE *PinnedMode = NULL;
     D3DKMDT_VIDPN_TARGET_MODE *NewMode = NULL;
     D3DKMDT_MODE_PREFERENCE Preference;
+    ULONG Refresh;
+    ULONG Divisor;
     ULONG Width;
     ULONG Height;
     ULONG Index;
@@ -677,11 +679,13 @@ SoftGpuUpdateTargetModeSet(
         NewMode->VideoSignalInfo.TotalSize.cy = Height;
         NewMode->VideoSignalInfo.ActiveSize.cx = Width;
         NewMode->VideoSignalInfo.ActiveSize.cy = Height;
-        NewMode->VideoSignalInfo.VSyncFreq.Numerator = 60;
-        NewMode->VideoSignalInfo.VSyncFreq.Denominator = 1;
-        NewMode->VideoSignalInfo.HSyncFreq.Numerator = 60 * Height;
-        NewMode->VideoSignalInfo.HSyncFreq.Denominator = 1;
-        NewMode->VideoSignalInfo.PixelRate = (SIZE_T)Width * Height * 60;
+        Refresh = SoftGpuModeRefresh(Device, Index);
+        Divisor = Refresh % 1000 == 0 ? 1000 : 1;
+        NewMode->VideoSignalInfo.VSyncFreq.Numerator = Refresh / Divisor;
+        NewMode->VideoSignalInfo.VSyncFreq.Denominator = 1000 / Divisor;
+        NewMode->VideoSignalInfo.HSyncFreq.Numerator = Refresh / Divisor * Height;
+        NewMode->VideoSignalInfo.HSyncFreq.Denominator = 1000 / Divisor;
+        NewMode->VideoSignalInfo.PixelRate = (SIZE_T)((ULONGLONG)Width * Height * Refresh / 1000);
         NewMode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 #if (REACTOS_WDDM_TARGET_LEVEL >= 2200)
         NewMode->WireFormatAndPreference.Value = 0;
@@ -1111,6 +1115,7 @@ SoftGpuSetDisplayMode(
 
         if (Device->Scanout != NULL)
             RtlZeroMemory(Device->Scanout, (SIZE_T)Mode->Pitch * Mode->Height);
+        SoftGpuVsyncTimerModeChanged(Device);
     }
 
     KeReleaseMutex(&Device->ScanoutMutex, FALSE);
