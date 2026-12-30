@@ -66,6 +66,6 @@ iwlbe.sys = 1
 
 [Strings]
 LiberNT            = "LiberNT Team"
-iwlbe201.DeviceDesc = "Intel Wi-Fi 7 BE201 320MHz (start-up test only)"
+iwlbe201.DeviceDesc = "Intel Wi-Fi 7 BE201 320MHz"
 iwl.ServiceDesc    = "LiberNT Intel Wi-Fi 7 BE201 Driver"
 DiskName           = "LiberNT Intel Wi-Fi 7 BE201 Driver Installation Disk"

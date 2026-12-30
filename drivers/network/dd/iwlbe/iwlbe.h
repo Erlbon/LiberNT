@@ -4,18 +4,16 @@
  * PURPOSE:     Registers, structures shared with the card, and internal interfaces.
  *              The definitions are from the Linux iwlwifi headers iwl-csr.h, iwl-prph.h, fw/file.h,
  *              fw/api/ctxt-info.h, fw/api/ctxt-info-v2.h and fw/api/alive.h.
+ *              Scanning, connecting and answering the system's requests is iwl7000's code, compiled into
+ *              this driver too; iwlbe_mld.c translates what it asks of the firmware.
  * COPYRIGHT:   Copyright 2026 LiberNT
  *              Parts copyright Intel, see COPYING.iwlwifi
  */
 
 #pragma once
 
-#include <ntddk.h>
-#include <ndis.h>
+#include "../iwl7000/iwl7000.h"
 #include <ntstrsafe.h>
-
-#define NDEBUG
-#include <debug.h>
 
 #define IWLBE_TAG 'eBwI'
 
@@ -55,6 +53,12 @@
 #define CSR_HW_IF_WAKE_ME           0x08000000
 #define CSR_INT_ALIVE               0x00000001  /* the same bits in CSR_INT and CSR_MSIX_HW_INT_CAUSES */
 #define CSR_INT_RESET_DONE          0x00000004
+#define CSR_INT_SW_RX               0x00000008
+#define CSR_INT_SW_ERR              0x02000000
+#define CSR_INT_HW_ERR              0x20000000
+#define CSR_INT_FH_RX               0x80000000
+#define CSR_INT_WANTED              (CSR_INT_FH_RX | CSR_INT_HW_ERR | CSR_INT_SW_ERR | CSR_INT_SW_RX)
+#define CSR_FH_INT_RX_MASK          0x40030000
 #define CSR_GP_MAC_INIT             0x00000040
 #define CSR_GP_ROM_START            0x00000080
 #define CSR_GP_MAC_STATUS           0x00100000
@@ -86,6 +90,8 @@
 #define PRPH_UMAG_SB_CPU_2_STATUS   0xD038C4
 #define PRPH_UREG_CHICK             0xD05C00
 #define PRPH_UREG_CHICK_MSI_ENABLE  0x01000000
+#define PRPH_UREG_DOORBELL_TO_ISR6  0xD05C04
+#define PRPH_UREG_DOORBELL_PNVM     0x00100000
 #define PRPH_UREG_UMAC_CURRENT_PC   0xD05C18
 
 #define IWLBE_MAC_TYPE_BZ           0x46
@@ -101,6 +107,18 @@
 #define IWLBE_RX_BUFFER_SIZE        4096
 #define IWLBE_CMD_RING              128
 #define IWLBE_ALIVE_OK              0xCAFE
+#define IWLBE_COMMAND_BUFFER        4096
+#define IWLBE_COMMAND_HEADER        8       /* struct iwl_cmd_header_wide */
+#define IWLBE_RESPONSE_MAX          1024
+#define IWLBE_FIRST_PIECE           20      /* what the card reads of a command or frame first */
+#define IWLBE_DESCRIPTOR_SIZE       256
+#define IWLBE_TX_RING               256
+#define IWLBE_TX_SLOTS              64      /* frames in flight per queue */
+#define IWLBE_TX_HEADER             32      /* struct iwl_cmd_header and struct iwl_tx_cmd */
+#define IWLBE_BYTE_COUNTS           4096    /* entries of 16 bits */
+#define IWLBE_TX_COMMAND            0x1C
+#define IWLBE_TX_NO_ENCRYPTION      0x0002  /* IWL_TX_FLAGS_ENCRYPT_DIS */
+#define IWLBE_TX_HIGH_PRIORITY      0x0004  /* IWL_TX_FLAGS_HIGH_PRI */
 
 typedef enum { IwlBeLmac, IwlBeUmac, IwlBePaging, IwlBeParts } IWLBE_PART;
 
@@ -115,6 +133,9 @@ typedef struct
     IWLBE_SECTION Loader;       /* IML, the image loader */
     IWLBE_SECTION Sections[IwlBeParts][IWLBE_MAX_SECTIONS];
     ULONG Count[IwlBeParts];
+    IWLBE_SECTION Pnvm;         /* the radio's data, for several cards */
+    ULONG PhyConfig;
+    ULONG Calibrations[2];      /* the regular image's: when to calibrate, by flow and by event */
 } IWLBE_FIRMWARE;
 
 #pragma pack(push, 1)
@@ -189,6 +210,7 @@ typedef struct
     UCHAR Reserved;
 } IWLBE_USED_BUFFER;            /* struct iwl_rx_completion_desc */
 C_ASSERT(sizeof(IWLBE_USED_BUFFER) == 4);
+#define IWLBE_USED_FRAGMENTED           0x01
 
 typedef struct
 {
@@ -213,35 +235,113 @@ typedef struct
 
 typedef struct
 {
-    NDIS_HANDLE AdapterHandle;
-    NDIS_HANDLE DmaHandle;
-    PUCHAR Registers;
-    ULONG RegistersLength;
+    PUCHAR Ring;                /* IWLBE_TX_RING descriptors */
+    ULONGLONG RingAddress;
+    PUSHORT ByteCounts;
+    ULONGLONG ByteCountsAddress;
+    PUCHAR Slots;               /* IWLBE_TX_SLOTS frames of IWL_TX_SLOT_SIZE */
+    ULONGLONG SlotsAddress;
+    ULONG Id;                   /* the firmware's number for the queue */
+    ULONG WritePtr;             /* the pointers count on past the ring's size */
+    ULONG ReadPtr;
+    BOOLEAN Known;              /* the firmware has the queue */
+    BOOLEAN Open;               /* frames may be added */
+} IWLBE_QUEUE;
 
-    ULONG HwRev;
+typedef enum { IwlBeQueueManagement, IwlBeQueueData, IwlBeQueues } IWLBE_QUEUE_USE;
+
+typedef struct
+{
+    IWL_DEVICE Wlan;            /* first: iwl7000's code gets this structure as its own */
+
     ULONG RfId;
     ULONG CnvId;
     ULONG CrfId;
     CHAR Name[24];              /* the part of the firmware's file name that depends on the card */
 
+    IWLBE_FREE_BUFFER *FreeRing;
     const IWLBE_USED_BUFFER *UsedRing;
     const volatile USHORT *RxClosed;
     const UCHAR *RxBuffers;
+    ULONGLONG RxBuffersAddress;
+    volatile LONG RxRequests;   /* who raises it from 0 reads the ring until it is 0 again, and owns the Rx fields below */
+    ULONG RxRead;
+    ULONG RxWrite;              /* counts on past the ring's size */
+    ULONG RxDoorbell;
+    BOOLEAN RxFragmented;       /* the packet being read continues in the next buffer */
+    ULONG RxLastSequence;       /* of the last unicast data frame, 0x10000 = none */
+    ULONG SessionStarted;       /* the last session protection that started */
+    UCHAR RxPacket[IWLBE_RX_BUFFER_SIZE + 64];  /* a packet put together for iwl7000's code */
+
+    PUCHAR CommandRing;
+    PUCHAR CommandBuffer;
+    ULONGLONG CommandBufferAddress;
+    ULONG CommandWrite;
+    volatile LONG CommandBusy;
+    volatile LONG CommandDone;
+    ULONG ResponseLength;
+    UCHAR Response[IWLBE_RESPONSE_MAX];
+
+    NDIS_SPIN_LOCK TxLock;      /* Queues and TxSequence */
+    IWLBE_QUEUE Queues[IwlBeQueues];
+    ULONG TxSequence;
+
+    IWLBE_SCRATCH *Scratch;
+    volatile LONG AliveSeen;
+    volatile LONG PnvmDone;
+    volatile LONG Failed;       /* the firmware or the card is gone: no command or frame is sent any more */
+    volatile LONG Interrupts;
     BOOLEAN Owned;              /* the card was taken over, so it has to be stopped */
     BOOLEAN Loaded;             /* the firmware reported that it is loaded, so it takes part in the reset */
 
+    /* What the firmware was told, for the commands that repeat it: only for the thread that sends commands */
+    BOOLEAN PhyAdded;
+    BOOLEAN LinkActive;
+    BOOLEAN StationAdded;
+    BOOLEAN Associated;
+    BOOLEAN Authorized;
+    UCHAR Bssid[6];
+    IWL_MAC_ASSOC Assoc;
+    ULONG Channel;
+    ULONG Rates;                /* the access point's, as IwlLegacyRateMask gives them */
+    ULONG BasicRates;
+    ULONG Capability;
+    BOOLEAN CtsProtection;
+    ULONG Keys;                 /* bit n: group key n, bit n + 4: pairwise key n */
+    volatile LONG SessionId;    /* the last session protection asked for */
+    volatile LONG NewCountry;   /* a country code whose rules to get, its source << 16, or 0 */
+
     const CHAR *Step;           /* what was being done, for the report */
+    ULONG LastCommand;          /* for the report */
     IWLBE_ALIVE Alive;
-    UCHAR MacAddress[6];
     BOOLEAN RadioAllowed;
+    ULONG PnvmChunks;
     ULONG Cpu[4];               /* where the card's processors were when the firmware did not answer */
 
     ULONG DmaBlocks;
-    IWLBE_DMA_BLOCK Dma[IwlBeParts * IWLBE_MAX_SECTIONS + 8];
+    IWLBE_DMA_BLOCK Dma[(IwlBeParts + 1) * IWLBE_MAX_SECTIONS + 20];
 } IWLBE_DEVICE;
+C_ASSERT(FIELD_OFFSET(IWLBE_DEVICE, Wlan) == 0);
 
+/* iwlbe_hw.c */
 BOOLEAN IwlBeParseFirmware(_In_reads_bytes_(Length) const UCHAR *File, _In_ ULONG Length, _Out_ IWLBE_FIRMWARE *Firmware);
+ULONG IwlBeFindPnvm(_In_ const IWLBE_SECTION *Pnvm, _In_reads_(3) const ULONG *SkuId, _In_ ULONG MacType, _In_ ULONG RfType,
+                    _Out_writes_(IWLBE_MAX_SECTIONS) IWLBE_SECTION *Chunks);
 NDIS_STATUS IwlBeIdentify(_Inout_ IWLBE_DEVICE *Dev);
 NDIS_STATUS IwlBeStart(_Inout_ IWLBE_DEVICE *Dev, _In_ const IWLBE_FIRMWARE *Firmware);
 VOID IwlBeStop(_Inout_ IWLBE_DEVICE *Dev);
 VOID IwlBeFreeDma(_Inout_ IWLBE_DEVICE *Dev);
+NDIS_STATUS IwlBeRegisterInterrupt(_Inout_ IWLBE_DEVICE *Dev);
+VOID IwlBeProcessRx(_Inout_ IWLBE_DEVICE *Dev);
+BOOLEAN IwlBeWaitFlag(_Inout_ IWLBE_DEVICE *Dev, _In_ const volatile LONG *Flag, _In_ ULONG Milliseconds);
+NDIS_STATUS IwlBeCommand(_Inout_ IWLBE_DEVICE *Dev, _In_ ULONG Id, _In_reads_bytes_(Length) const VOID *Data, _In_ ULONG Length,
+                         _Out_writes_bytes_to_opt_(ResponseMax, *ResponseLength) PVOID Response, _In_ ULONG ResponseMax,
+                         _Out_opt_ PULONG ResponseLength);
+NDIS_STATUS IwlBeQueueFrame(_Inout_ IWLBE_DEVICE *Dev, _In_ IWLBE_QUEUE_USE Use, _In_reads_bytes_(Length) const UCHAR *Frame,
+                            _In_ ULONG Length, _In_ ULONG Flags);
+VOID IwlBeReclaim(_Inout_ IWLBE_DEVICE *Dev, _In_ ULONG QueueId, _In_ ULONG Index);
+
+/* iwlbe_mld.c */
+NDIS_STATUS IwlBeConfigure(_Inout_ IWLBE_DEVICE *Dev, _In_ const IWLBE_FIRMWARE *Firmware);
+VOID IwlBeHandlePacket(_Inout_ IWLBE_DEVICE *Dev, _In_reads_bytes_(Length) const UCHAR *Packet, _In_ ULONG Length);
+VOID IwlBeFail(_Inout_ IWLBE_DEVICE *Dev);

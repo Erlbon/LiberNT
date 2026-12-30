@@ -10,7 +10,15 @@ add_definitions(
     -DNDIS_MINIPORT_DRIVER
     -DNDIS_LEGACY_DRIVER=1)
 
-add_library(iwlbe MODULE iwlbe.c iwlbe_hw.c iwlbe.rc)
+add_library(iwlbe MODULE
+    iwlbe.c
+    iwlbe_hw.c
+    iwlbe_mld.c
+    ../iwl7000/iwl7000_calib.c
+    ../iwl7000/iwl7000_mlme.c
+    ../iwl7000/iwl7000_oid.c
+    ../iwl7000/iwl7000_scan.c
+    iwlbe.rc)
 set_module_type(iwlbe kernelmodedriver)
 add_importlibs(iwlbe ndis ntoskrnl hal)
 add_cd_file(TARGET iwlbe DESTINATION reactos/system32/drivers NO_CAB FOR all)
