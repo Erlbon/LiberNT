@@ -427,6 +427,12 @@ IwlMiniportSendNetBufferLists(
     /* nwifi sends 802.11 frames (EAPOL and data), one buffer per list; IwlTxData refuses what does not fit a Tx slot */
     for (Nbl = NetBufferLists; Nbl; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl))
     {
+        if (Dev->Removed)
+        {
+            NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_NOT_ACCEPTED;
+            continue;
+        }
+
         NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_SUCCESS;
         for (Nb = NET_BUFFER_LIST_FIRST_NB(Nbl); Nb; Nb = NET_BUFFER_NEXT_NB(Nb))
         {
@@ -458,6 +464,33 @@ IwlMiniportSendNetBufferLists(
     NdisMSendNetBufferListsComplete(MiniportAdapterContext, NetBufferLists,
                                     (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) ?
                                     NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
+}
+
+/* IwlMiniportSendNetBufferLists completes every list before it returns, so there is never one to cancel */
+static
+VOID
+NTAPI
+IwlMiniportCancelSend(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PVOID CancelId)
+{
+    UNREFERENCED_PARAMETER(MiniportAdapterContext);
+    UNREFERENCED_PARAMETER(CancelId);
+}
+
+static
+VOID
+NTAPI
+IwlMiniportDevicePnPEventNotify(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PNET_DEVICE_PNP_EVENT NetDevicePnPEvent)
+{
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (NetDevicePnPEvent->DevicePnPEvent == NdisDevicePnPEventSurpriseRemoved)
+        Dev->Removed = TRUE;
 }
 
 static
@@ -546,6 +579,8 @@ DriverEntry(
     Characteristics.CancelOidRequestHandler = IwlMiniportCancelOidRequest;
     Characteristics.SendNetBufferListsHandler = IwlMiniportSendNetBufferLists;
     Characteristics.ReturnNetBufferListsHandler = IwlMiniportReturnNetBufferLists;
+    Characteristics.CancelSendHandler = IwlMiniportCancelSend;
+    Characteristics.DevicePnPEventNotifyHandler = IwlMiniportDevicePnPEventNotify;
 
     return NdisMRegisterMiniportDriver(DriverObject, RegistryPath, NULL, &Characteristics,
                                        &IwlMiniportDriverHandle);

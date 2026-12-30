@@ -519,6 +519,7 @@ typedef struct _IWL_DEVICE
     NDIS_HANDLE DmaHandle;
     volatile UCHAR *Registers;
     ULONG RegistersLength;
+    volatile BOOLEAN Removed;           /* surprise removal: refuse sends and OID requests until NDIS halts the adapter */
     ULONG HwRev;
     BOOLEAN Is9000;                     /* Wireless-AC 9260: 9000 family, else the 7000 family */
     IWL_FIRMWARE *Fw;                   /* the parsed firmware file, valid while FwRaw is */
