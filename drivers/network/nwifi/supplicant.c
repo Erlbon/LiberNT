@@ -32,7 +32,7 @@ typedef struct _NWIFI_SUPPLICANT
     UCHAR     Passphrase[NWIFI_CREDENTIAL_MAX + 1];
     ULONG     PassphraseLen;
     UCHAR     OwnMac[IEEE80211_ADDR_LEN];
-    BOOLEAN   KeysInstalled;
+    ULONG     InstalledPtkSerial;   /* 0: no pairwise key in yet                */
     volatile LONG InstallQueued;
     ULONG     Generation;           /* invalidates queued work across sessions */
     UCHAR     RandomPool[NWIFI_RANDOM_POOL];
@@ -58,6 +58,7 @@ typedef struct _NWIFI_INSTALL_KEYS_CONTEXT
     PNWIFI_MSM Msm;
     ULONG Generation;
     UCHAR PeerMac[IEEE80211_ADDR_LEN];
+    BOOLEAN Unencrypted;
     ULONG EapolLength;
     UCHAR Eapol[256];
 } NWIFI_INSTALL_KEYS_CONTEXT, *PNWIFI_INSTALL_KEYS_CONTEXT;
@@ -534,7 +535,7 @@ NwifiSupplicantSetPassphrase(
     }
     Sup->Generation++;
     Sup->Initialised = FALSE;
-    Sup->KeysInstalled = FALSE;
+    Sup->InstalledPtkSerial = 0;
     Sup->InstallQueued = 0;
     RtlSecureZeroMemory(Sup->Passphrase, sizeof(Sup->Passphrase));
     RtlCopyMemory(Sup->Passphrase, Passphrase, Length);
@@ -690,7 +691,7 @@ NwifiSupplicantStart(
     Sup->SaePending = AuthAlgorithm == DOT11_AUTH_ALGO_WPA3_SAE;
     Sup->SaeH2e = FALSE;
     RsnaSaeClear(&Sup->Sae);
-    Sup->KeysInstalled = FALSE;
+    Sup->InstalledPtkSerial = 0;
     Sup->InstallQueued = 0;
     Sup->InstalledGtkSerial = 0;
     Sup->InstalledIgtkSerial = 0;
@@ -1170,7 +1171,7 @@ NwifiSupplicantStop(
         }
         Sup->Generation++;
         Sup->Initialised = FALSE;
-        Sup->KeysInstalled = FALSE;
+        Sup->InstalledPtkSerial = 0;
         Sup->InstallQueued = 0;
         RtlSecureZeroMemory(Sup->Passphrase, sizeof(Sup->Passphrase));
         Sup->PassphraseLen = 0;
@@ -1196,7 +1197,7 @@ NwifiSupplicantResetSession(
     {
         RsnaReset(&Sup->Ctx);
         Sup->Generation++;
-        Sup->KeysInstalled = FALSE;
+        Sup->InstalledPtkSerial = 0;
         Sup->InstallQueued = 0;
         Sup->InstalledGtkSerial = 0;
         Sup->InstalledIgtkSerial = 0;
@@ -1276,7 +1277,7 @@ NwifiSupplicantSendMessage4(
                                 EAPOL_ETHERTYPE,
                                 Context->Eapol,
                                 Context->EapolLength,
-                                TRUE,
+                                Context->Unencrypted,
                                 SendWait);
     if (Status == NDIS_STATUS_SUCCESS)
     {
@@ -1307,6 +1308,8 @@ NwifiSupplicantInstallKeysWorker(
     RSNA_KEYS Keys;
     DOT11_CIPHER_ALGORITHM Cipher;
     DOT11_MAC_ADDRESS Bssid;
+    BOOLEAN NewGtk;
+    BOOLEAN NewIgtk;
     NDIS_STATUS Status;
 
     if (Context == NULL || Context->Msm == NULL)
@@ -1322,18 +1325,22 @@ NwifiSupplicantInstallKeysWorker(
      * supplicant between queueing and running this item. */
     NdisAcquireSpinLock(&Msm->Lock);
     Sup = Msm->Supplicant;
-    if (Sup == NULL || Sup->Generation != Context->Generation ||
-        !Sup->Initialised || Sup->KeysInstalled)
+    if (Sup == NULL || Sup->Generation != Context->Generation || !Sup->Initialised)
     {
         NdisReleaseSpinLock(&Msm->Lock);
         goto Exit;
     }
+    ASSERT(Sup->InstallQueued == 1);
+    ASSERT(!Sup->GroupInstallQueued);
     if (RsnaGetKeys(&Sup->Ctx, &Keys) != RSNA_OK)
     {
         Sup->InstallQueued = 0;
         NdisReleaseSpinLock(&Msm->Lock);
         goto Exit;
     }
+    ASSERT(Keys.ptkSerial != Sup->InstalledPtkSerial);
+    NewGtk = Keys.gtkSerial != Sup->InstalledGtkSerial;
+    NewIgtk = Keys.igtkSerial != Sup->InstalledIgtkSerial;
     RtlCopyMemory(Bssid, Msm->CurrentBssid, IEEE80211_ADDR_LEN);
     NdisReleaseSpinLock(&Msm->Lock);
 
@@ -1359,13 +1366,14 @@ NwifiSupplicantInstallKeysWorker(
     Status = NwifiInstallPairwiseKey(Adapter, Cipher, Bssid,
                                      (PUCHAR)Keys.tk, (ULONG)Keys.tkLen);
 
-    if (Status == NDIS_STATUS_SUCCESS && Keys.gtkLen != 0)
+    if (Status == NDIS_STATUS_SUCCESS && NewGtk)
     {
         Status = NwifiInstallGroupKey(Adapter, NwifiGroupCipherFromKeys(&Keys), Keys.gtkKeyId,
                                       (PUCHAR)Keys.gtk, (ULONG)Keys.gtkLen, Keys.gtkRsc);
     }
-    if (Status == NDIS_STATUS_SUCCESS && Keys.igtkLen != 0)
+    if (Status == NDIS_STATUS_SUCCESS && NewIgtk)
     {
+        ASSERT(Keys.igtkLen != 0);
         NwifiInstallIgtk(Adapter, &Keys);
     }
     if (Status != NDIS_STATUS_SUCCESS)
@@ -1373,10 +1381,7 @@ NwifiSupplicantInstallKeysWorker(
         NdisAcquireSpinLock(&Msm->Lock);
         Sup = Msm->Supplicant;
         if (Sup != NULL && Sup->Generation == Context->Generation)
-        {
-            Sup->KeysInstalled = FALSE;
             Sup->InstallQueued = 0;
-        }
         NdisReleaseSpinLock(&Msm->Lock);
         NwifiQueueNotification(Adapter->InterfaceIndex,
                                NwifiNotifyConnectComplete,
@@ -1388,13 +1393,13 @@ NwifiSupplicantInstallKeysWorker(
     /* A disconnect can invalidate the session while the blocking key OIDs run. */
     NdisAcquireSpinLock(&Msm->Lock);
     Sup = Msm->Supplicant;
-    if (Sup == NULL || Sup->Generation != Context->Generation ||
-        !Sup->Initialised || Sup->KeysInstalled)
+    if (Sup == NULL || Sup->Generation != Context->Generation || !Sup->Initialised)
     {
         NdisReleaseSpinLock(&Msm->Lock);
         goto Exit;
     }
-    Sup->KeysInstalled = TRUE;
+    ASSERT(Sup->InstallQueued == 1);
+    Sup->InstalledPtkSerial = Keys.ptkSerial;
     Sup->InstallQueued = 0;
     Sup->InstalledGtkSerial = Keys.gtkSerial;
     Sup->InstalledIgtkSerial = Keys.igtkSerial;
@@ -1434,7 +1439,7 @@ NwifiSupplicantInstallGroupKeysWorker(
     NdisAcquireSpinLock(&Msm->Lock);
     Sup = Msm->Supplicant;
     if (Sup == NULL || Sup->Generation != Context->Generation ||
-        !Sup->Initialised || !Sup->KeysInstalled ||
+        !Sup->Initialised || Sup->InstalledPtkSerial == 0 ||
         RsnaGetKeys(&Sup->Ctx, &Keys) != RSNA_OK)
     {
         if (Sup != NULL && Sup->Generation == Context->Generation)
@@ -1443,6 +1448,7 @@ NwifiSupplicantInstallGroupKeysWorker(
         goto Exit;
     }
     ASSERT(Sup->GroupInstallQueued);
+    ASSERT(Sup->InstallQueued == 0);
     NewGtk = Keys.gtkSerial != Sup->InstalledGtkSerial;
     NewIgtk = Keys.igtkSerial != Sup->InstalledIgtkSerial;
     NdisReleaseSpinLock(&Msm->Lock);
@@ -1529,13 +1535,19 @@ NwifiSupplicantRxEapol(
     BOOLEAN QueueInstall = FALSE;
     BOOLEAN QueueGroupInstall = FALSE;
     BOOLEAN DeferReply = FALSE;
-    BOOLEAN ReplyUnencrypted = TRUE;
+    BOOLEAN ReplyUnencrypted;
     BOOLEAN QueueRefill = FALSE;
+    BOOLEAN Pairwise;
+    BOOLEAN HasMic;
     NDIS_STATUS SendStatus;
 
     UNREFERENCED_PARAMETER(DstMac);
 
     RtlZeroMemory(OutFrame, sizeof(OutFrame));
+
+    /* The Key Type and Key MIC bits of the Key Information field */
+    Pairwise = Length >= 7 && (Eapol[6] & 0x08) != 0;
+    HasMic = Length >= 7 && (Eapol[5] & 0x01) != 0;
 
     /* No supplicant armed (open network, or PSK not seeded): consume the EAPOL
      * frame anyway so it never leaks up to TCP/IP as bogus Ethernet. */
@@ -1571,15 +1583,16 @@ NwifiSupplicantRxEapol(
         Sup->RefillQueued = TRUE;
         QueueRefill = TRUE;
     }
-    if (NewState == RSNA_STATE_COMPLETED &&
-        !Sup->KeysInstalled && Sup->InstallQueued == 0)
+    if (NewState == RSNA_STATE_COMPLETED && Pairwise && HasMic && OutLen != 0 &&
+        Sup->Ctx.keys.ptkSerial != Sup->InstalledPtkSerial &&
+        Sup->InstallQueued == 0 && !Sup->GroupInstallQueued)
     {
         Sup->InstallQueued = 1;
         Generation = Sup->Generation;
         QueueInstall = TRUE;
     }
-    if (NewState == RSNA_STATE_COMPLETED && Sup->KeysInstalled &&
-        !Sup->GroupInstallQueued &&
+    if (NewState == RSNA_STATE_COMPLETED && Sup->InstalledPtkSerial != 0 &&
+        Sup->InstallQueued == 0 && !Sup->GroupInstallQueued &&
         (Sup->Ctx.keys.gtkSerial != Sup->InstalledGtkSerial ||
          Sup->Ctx.keys.igtkSerial != Sup->InstalledIgtkSerial))
     {
@@ -1587,11 +1600,13 @@ NwifiSupplicantRxEapol(
         Generation = Sup->Generation;
         QueueGroupInstall = TRUE;
     }
-    DeferReply = (NewState == RSNA_STATE_COMPLETED &&
-                  !Sup->KeysInstalled);
-    if (NewState == RSNA_STATE_COMPLETED && Sup->KeysInstalled &&
-        Length >= 7 && !(Eapol[6] & 0x08))
-        ReplyUnencrypted = FALSE;
+    /* The install worker sends the message 4 of a new pairwise key; what gets no answer here the AP sends again */
+    DeferReply = (NewState == RSNA_STATE_COMPLETED && HasMic &&
+                  (Sup->InstalledPtkSerial == 0 || Sup->InstallQueued != 0 ||
+                   (Pairwise && Sup->Ctx.keys.ptkSerial != Sup->InstalledPtkSerial)));
+    /* A pairwise key protects EAPOL-Key frames too, except a repeated message 4: the AP may not have the key yet */
+    ReplyUnencrypted = (Sup->InstalledPtkSerial == 0 ||
+                        (Pairwise && HasMic && Sup->Ctx.keys.ptkSerial == Sup->InstalledPtkSerial));
     NdisReleaseSpinLock(&Msm->Lock);
 
     DPRINT("NWIFI: sup eapol in %lu out %lu state %d err %d\n",
@@ -1632,6 +1647,7 @@ NwifiSupplicantRxEapol(
             Context->Msm = Msm;
             Context->Generation = Generation;
             RtlCopyMemory(Context->PeerMac, SrcMac, sizeof(Context->PeerMac));
+            Context->Unencrypted = ReplyUnencrypted;
             Context->EapolLength = (ULONG)OutLen;
             RtlCopyMemory(Context->Eapol, OutFrame, Context->EapolLength);
         }

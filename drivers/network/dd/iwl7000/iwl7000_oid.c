@@ -857,6 +857,9 @@ IwlMiniportOidRequest(
 {
     IWL_DEVICE *Dev = MiniportAdapterContext;
 
+    if (Dev->Removed)
+        return NDIS_STATUS_NOT_ACCEPTED;
+
     switch (OidRequest->RequestType)
     {
         case NdisRequestQueryInformation:

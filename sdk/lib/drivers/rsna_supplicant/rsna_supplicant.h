@@ -102,6 +102,7 @@ typedef struct _RSNA_KEYS
     rsna_u8     igtkIpn[RSNA_IPN_LEN];
 
     /* Count the keys received: a retransmitted key must not be installed again (KRACK). */
+    rsna_u32    ptkSerial;
     rsna_u32    gtkSerial;
     rsna_u32    igtkSerial;
 } RSNA_KEYS;
@@ -140,8 +141,11 @@ typedef struct _RSNA_CTX
     int         haveAnonce;
     int         haveSnonce;
 
-    rsna_u8     replayCounter[8];           /* last replay counter answered     */
+    rsna_u8     replayCounter[8];           /* of the last frame with a good MIC */
     int         haveReplay;
+
+    /* PTK of the handshake in progress: message 1 has no MIC, so keys.ptk waits for message 3. */
+    rsna_u8     tptk[RSNA_PTK_MAX_LEN];
 
     /* Derived keys (valid once state == COMPLETED). */
     RSNA_KEYS   keys;

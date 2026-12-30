@@ -33,7 +33,10 @@ host_c_test(NAME ndis.ndis6_restart_in_place SOURCE t_ndis6_restart_in_place.c C
 host_c_test(NAME ndis.ndis6_queued_start SOURCE t_ndis6_queued_start.c COMPONENT ndis)
 host_c_test(NAME ndis.wdi_connection_settings SOURCE t_wdi_connection_settings.c COMPONENT ndis)
 host_c_test(NAME ndis.e1000_rx_return SOURCE t_e1000_rx_return.c COMPONENT e1000e)
-host_c_test(NAME ndis.iwl7000_bringup SOURCE t_iwl7000.c COMPONENT iwl7000 DEFINES "SOURCE_ROOT=\"${REACTOS_HOST_SOURCE_ROOT}\"")
+host_extract(${CMAKE_CURRENT_BINARY_DIR}/ndis_miniport_validation_code.h SOURCE ${REACTOS_HOST_SOURCE_ROOT}/drivers/network/ndis/ndis/60driver.c
+    FUNCTIONS Ndis6IsSupportedMinorVersion Ndis6ValidateMiniportDriverCharacteristics Ndis6ValidateMiniportDriverEntryPoints)
+host_c_test(NAME ndis.iwl7000_bringup SOURCE t_iwl7000.c COMPONENT iwl7000 DEFINES "SOURCE_ROOT=\"${REACTOS_HOST_SOURCE_ROOT}\""
+    SOURCES ${CMAKE_CURRENT_BINARY_DIR}/ndis_miniport_validation_code.h INCLUDES ${CMAKE_CURRENT_BINARY_DIR})
 host_c_test(NAME ndis.iwlbe_bringup SOURCE t_iwlbe.c COMPONENT iwlbe DEFINES "SOURCE_ROOT=\"${REACTOS_HOST_SOURCE_ROOT}\"")
 
 host_extract(${CMAKE_CURRENT_BINARY_DIR}/rsna_ap_frame.h SOURCE ${REACTOS_HOST_SOURCE_ROOT}/sdk/lib/drivers/rsna_supplicant/test_rsna.c
