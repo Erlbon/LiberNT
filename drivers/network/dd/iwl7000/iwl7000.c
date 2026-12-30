@@ -424,6 +424,8 @@ IwlMiniportSendNetBufferLists(
 
     UNREFERENCED_PARAMETER(PortNumber);
 
+    ASSERT(Dev->AdapterHandle != NULL);
+
     /* nwifi sends 802.11 frames (EAPOL and data), one buffer per list; IwlTxData refuses what does not fit a Tx slot */
     for (Nbl = NetBufferLists; Nbl; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl))
     {
@@ -461,7 +463,7 @@ IwlMiniportSendNetBufferLists(
                 break;
         }
     }
-    NdisMSendNetBufferListsComplete(MiniportAdapterContext, NetBufferLists,
+    NdisMSendNetBufferListsComplete(Dev->AdapterHandle, NetBufferLists,
                                     (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) ?
                                     NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
 }
