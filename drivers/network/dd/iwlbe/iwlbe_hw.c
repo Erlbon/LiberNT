@@ -435,13 +435,18 @@ IwlBePrepareMemory(IWLBE_DEVICE *Dev, const IWLBE_FIRMWARE *Firmware, PULONGLONG
     Dev->FreeRing = IwlBeAllocateDma(Dev, IWLBE_RX_RING * sizeof(*Dev->FreeRing), &Free);
     Dev->UsedRing = IwlBeAllocateDma(Dev, IWLBE_RX_RING * sizeof(*Dev->UsedRing), &Used);
     Dev->RxClosed = IwlBeAllocateDma(Dev, sizeof(*Dev->RxClosed), &Closed);
-    Dev->RxBuffers = IwlBeAllocateDma(Dev, IWLBE_RX_BUFFERS * IWLBE_RX_BUFFER_SIZE, &Dev->RxBuffersAddress);
-    if (!Dev->FreeRing || !Dev->UsedRing || !Dev->RxClosed || !Dev->RxBuffers)
+    if (!Dev->FreeRing || !Dev->UsedRing || !Dev->RxClosed)
         return FALSE;
+    for (i = 0; i < IWLBE_RX_BLOCKS; i++)
+    {
+        Dev->RxBuffers[i] = IwlBeAllocateDma(Dev, IWLBE_RX_BLOCK_BUFFERS * IWLBE_RX_BUFFER_SIZE, &Dev->RxBuffersAddress[i]);
+        if (!Dev->RxBuffers[i])
+            return FALSE;
+    }
     for (i = 0; i < IWLBE_RX_BUFFERS; i++)
     {
         Dev->FreeRing[i].Id = (USHORT)(i + 1);
-        Dev->FreeRing[i].Address = Dev->RxBuffersAddress + i * IWLBE_RX_BUFFER_SIZE;
+        Dev->FreeRing[i].Address = Dev->RxBuffersAddress[i / IWLBE_RX_BLOCK_BUFFERS] + (i % IWLBE_RX_BLOCK_BUFFERS) * IWLBE_RX_BUFFER_SIZE;
     }
     Dev->RxWrite = IWLBE_RX_BUFFERS;
 
@@ -562,13 +567,13 @@ IwlBeReadRing(IWLBE_DEVICE *Dev)
         }
         /* A packet over several buffers is dropped: nothing that was agreed on is that long */
         if (!Dev->RxFragmented && !Fragmented)
-            IwlBeReadBuffer(Dev, Dev->RxBuffers + (Id - 1) * IWLBE_RX_BUFFER_SIZE);
+            IwlBeReadBuffer(Dev, Dev->RxBuffers[(Id - 1) / IWLBE_RX_BLOCK_BUFFERS] + ((Id - 1) % IWLBE_RX_BLOCK_BUFFERS) * IWLBE_RX_BUFFER_SIZE);
         Dev->RxFragmented = Fragmented;
         Dev->RxRead = (Dev->RxRead + 1) % IWLBE_RX_RING;
 
         Free = &Dev->FreeRing[Dev->RxWrite % IWLBE_RX_RING];
         Free->Id = (USHORT)Id;
-        Free->Address = Dev->RxBuffersAddress + (Id - 1) * IWLBE_RX_BUFFER_SIZE;
+        Free->Address = Dev->RxBuffersAddress[(Id - 1) / IWLBE_RX_BLOCK_BUFFERS] + ((Id - 1) % IWLBE_RX_BLOCK_BUFFERS) * IWLBE_RX_BUFFER_SIZE;
         Dev->RxWrite++;
     }
 
@@ -651,20 +656,23 @@ IwlBeAddPiece(PUCHAR Descriptor, ULONGLONG Address, ULONG Length)
 NDIS_STATUS
 IwlBeCommand(IWLBE_DEVICE *Dev, ULONG Id, const VOID *Data, ULONG Length, PVOID Response, ULONG ResponseMax, PULONG ResponseLength)
 {
-    PUCHAR Descriptor = Dev->CommandRing + (Dev->CommandWrite % IWLBE_CMD_RING) * IWLBE_DESCRIPTOR_SIZE;
     ULONG Total = IWLBE_COMMAND_HEADER + Length;
-    LONG Busy;
+    PUCHAR Descriptor;
 
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     ASSERT(Id >> 8);
     ASSERT(Total <= IWLBE_COMMAND_BUFFER);
 
+    /* The scan thread and the block acknowledgement work item send commands */
+    while (InterlockedExchange(&Dev->CommandBusy, 1))
+        NdisMSleep(1000);
     if (Dev->Failed)
+    {
+        InterlockedExchange(&Dev->CommandBusy, 0);
         return NDIS_STATUS_FAILURE;
-    Busy = InterlockedExchange(&Dev->CommandBusy, 1);
-    ASSERT(Busy == 0);
-    (VOID)Busy;
+    }
 
+    Descriptor = Dev->CommandRing + (Dev->CommandWrite % IWLBE_CMD_RING) * IWLBE_DESCRIPTOR_SIZE;
     Dev->LastCommand = Id;
     RtlZeroMemory(Dev->CommandBuffer, IWLBE_COMMAND_HEADER);
     Dev->CommandBuffer[0] = (UCHAR)Id;
@@ -701,17 +709,18 @@ IwlBeCommand(IWLBE_DEVICE *Dev, ULONG Id, const VOID *Data, ULONG Length, PVOID 
 
 /*
  * iwl_txq_gen2_tx: an 802.11 frame with a 24-byte header is copied into a slot behind its Tx command, whose flags
- * the caller gives. Callable up to DISPATCH_LEVEL.
+ * the caller gives. In a queue for QoS it becomes a QoS data frame of TID 0, with padding behind the longer header.
+ * Callable up to DISPATCH_LEVEL.
  */
 NDIS_STATUS
 IwlBeQueueFrame(IWLBE_DEVICE *Dev, IWLBE_QUEUE_USE Use, const UCHAR *Frame, ULONG Length, ULONG Flags)
 {
     IWLBE_QUEUE *Queue = &Dev->Queues[Use];
+    ULONG Payload = Length - IWL_HDR_SIZE_NONQOS, Header = IWL_HDR_SIZE_NONQOS, Pad = 0, Index, Chunks, *Sequence;
     PUCHAR Slot, Descriptor;
     ULONGLONG Address;
-    ULONG Index, Chunks;
 
-    if (Length <= IWL_HDR_SIZE_NONQOS || Length > IWL_TX_SLOT_SIZE - IWLBE_TX_HEADER)
+    if (Length <= IWL_HDR_SIZE_NONQOS || Length > IWL_TX_SLOT_SIZE - IWLBE_TX_HEADER - 4)
         return NDIS_STATUS_INVALID_DATA;
 
     NdisAcquireSpinLock(&Dev->TxLock);
@@ -731,27 +740,37 @@ IwlBeQueueFrame(IWLBE_DEVICE *Dev, IWLBE_QUEUE_USE Use, const UCHAR *Frame, ULON
     Slot = Queue->Slots + (Queue->WritePtr % IWLBE_TX_SLOTS) * IWL_TX_SLOT_SIZE;
     Address = Queue->SlotsAddress + (Queue->WritePtr % IWLBE_TX_SLOTS) * IWL_TX_SLOT_SIZE;
 
-    RtlZeroMemory(Slot, IWLBE_TX_HEADER);
+    Sequence = &Dev->TxSequence;
+    if (Queue->Qos)
+    {
+        Header += 2;
+        Pad = 2;
+        Sequence = &Queue->Sequence;
+    }
+    RtlZeroMemory(Slot, IWLBE_TX_HEADER + Header + Pad);
     Slot[0] = IWLBE_TX_COMMAND;
     IwlPut16(Slot + 2, ((Queue->Id & 0x1F) << 8) | Index);
-    IwlPut16(Slot + 4, Length);
+    IwlPut16(Slot + 4, Header + Payload);
     IwlPut16(Slot + 6, Flags);
-    IwlPut32(Slot + 8, (IWL_HDR_SIZE_NONQOS / 2) << 8);
-    RtlCopyMemory(Slot + IWLBE_TX_HEADER, Frame, Length);
-    IwlPut16(Slot + IWLBE_TX_HEADER + 22, Dev->TxSequence);
-    Dev->TxSequence = (Dev->TxSequence + 0x10) & 0xFFF0;
+    IwlPut32(Slot + 8, (Header / 2) << 8 | (Pad ? IWLBE_TX_HEADER_PADDED : 0));
+    RtlCopyMemory(Slot + IWLBE_TX_HEADER, Frame, IWL_HDR_SIZE_NONQOS);
+    RtlCopyMemory(Slot + IWLBE_TX_HEADER + Header + Pad, Frame + IWL_HDR_SIZE_NONQOS, Payload);
+    if (Queue->Qos)
+        Slot[IWLBE_TX_HEADER] |= 0x80;
+    IwlPut16(Slot + IWLBE_TX_HEADER + 22, *Sequence);
+    *Sequence = (*Sequence + 0x10) & 0xFFF0;
     if (!(Flags & IWLBE_TX_NO_ENCRYPTION))
         Slot[IWLBE_TX_HEADER + 1] |= 0x40;
 
     Descriptor = Queue->Ring + Index * IWLBE_DESCRIPTOR_SIZE;
     RtlZeroMemory(Descriptor, IWLBE_DESCRIPTOR_SIZE);
     IwlBeAddPiece(Descriptor, Address, IWLBE_FIRST_PIECE);
-    IwlBeAddPiece(Descriptor, Address + IWLBE_FIRST_PIECE, IWLBE_TX_HEADER + IWL_HDR_SIZE_NONQOS - IWLBE_FIRST_PIECE);
-    IwlBeAddPiece(Descriptor, Address + IWLBE_TX_HEADER + IWL_HDR_SIZE_NONQOS, Length - IWL_HDR_SIZE_NONQOS);
+    IwlBeAddPiece(Descriptor, Address + IWLBE_FIRST_PIECE, IWLBE_TX_HEADER + Header + Pad - IWLBE_FIRST_PIECE);
+    IwlBeAddPiece(Descriptor, Address + IWLBE_TX_HEADER + Header + Pad, Payload);
 
     /* The frame's length, and how many 64-byte blocks of the descriptor to fetch, less one */
     Chunks = (2 + IwlGet16(Descriptor) * 10 + 63) / 64;
-    Queue->ByteCounts[Index] = (USHORT)(Length | (Chunks - 1) << 14);
+    Queue->ByteCounts[Index] = (USHORT)((Header + Payload) | (Chunks - 1) << 14);
 
     Queue->WritePtr++;
     KeMemoryBarrier();

@@ -103,7 +103,9 @@
 
 #define IWLBE_MAX_SECTIONS          64
 #define IWLBE_RX_RING               4096
-#define IWLBE_RX_BUFFERS            64
+#define IWLBE_RX_BLOCKS             8       /* pieces of memory with 64 buffers each */
+#define IWLBE_RX_BLOCK_BUFFERS      64
+#define IWLBE_RX_BUFFERS            (IWLBE_RX_BLOCKS * IWLBE_RX_BLOCK_BUFFERS)
 #define IWLBE_RX_BUFFER_SIZE        4096
 #define IWLBE_CMD_RING              128
 #define IWLBE_ALIVE_OK              0xCAFE
@@ -113,12 +115,15 @@
 #define IWLBE_FIRST_PIECE           20      /* what the card reads of a command or frame first */
 #define IWLBE_DESCRIPTOR_SIZE       256
 #define IWLBE_TX_RING               256
-#define IWLBE_TX_SLOTS              64      /* frames in flight per queue */
+#define IWLBE_TX_SLOTS              128     /* frames in flight per queue */
 #define IWLBE_TX_HEADER             32      /* struct iwl_cmd_header and struct iwl_tx_cmd */
 #define IWLBE_BYTE_COUNTS           4096    /* entries of 16 bits */
 #define IWLBE_TX_COMMAND            0x1C
 #define IWLBE_TX_NO_ENCRYPTION      0x0002  /* IWL_TX_FLAGS_ENCRYPT_DIS */
 #define IWLBE_TX_HIGH_PRIORITY      0x0004  /* IWL_TX_FLAGS_HIGH_PRI */
+#define IWLBE_TX_HEADER_PADDED      0x2000  /* TX_CMD_OFFLD_PAD */
+#define IWLBE_TIDS                  8
+#define IWLBE_WINDOW                64      /* the most frames one block acknowledgement covers */
 
 typedef enum { IwlBeLmac, IwlBeUmac, IwlBePaging, IwlBeParts } IWLBE_PART;
 
@@ -246,9 +251,59 @@ typedef struct
     ULONG ReadPtr;
     BOOLEAN Known;              /* the firmware has the queue */
     BOOLEAN Open;               /* frames may be added */
+    BOOLEAN Qos;                /* its frames get a QoS control field and sequence numbers of their own */
+    ULONG Sequence;
 } IWLBE_QUEUE;
 
 typedef enum { IwlBeQueueManagement, IwlBeQueueData, IwlBeQueues } IWLBE_QUEUE_USE;
+
+typedef enum { IwlBeModeLegacy, IwlBeModeHt, IwlBeModeVht } IWLBE_MODE;     /* enum iwl_tlc_mng_cfg_mode */
+
+/* What the access point offers beyond the legacy rates, less what this card or the channel does not allow */
+typedef struct
+{
+    BOOLEAN Qos;
+    IWLBE_MODE Mode;
+    ULONG Width;                /* 20 MHz << Width */
+    ULONG ControlPosition;      /* where in it the 20 MHz channel is, IWL_PHY_CTRL_POS_* */
+    ULONG Protection;           /* the HT operation element's protection mode */
+    ULONG ShortGuard;           /* bit n: at the width n */
+    ULONG Coding;               /* IWL_TLC_MNG_CFG_FLAGS_* */
+    ULONG Rates[2];             /* the MCS mask with one and with two streams */
+    ULONG MaxFrame;
+    ULONG BundleSize;
+    ULONG BundleSpacing;
+    UCHAR Access[4][8];         /* struct iwl_ac_qos for each access category */
+} IWLBE_PEER;
+
+typedef struct _IWLBE_HELD
+{
+    struct _IWLBE_HELD *Next;
+    ULONG Length;
+    UCHAR Packet[ANYSIZE_ARRAY];
+} IWLBE_HELD;
+
+/* A block acknowledgement session of received frames. Only the reader of the Rx ring changes it. */
+typedef struct
+{
+    BOOLEAN Active;
+    BOOLEAN Valid;              /* a frame of the session has arrived */
+    ULONG Id;                   /* the firmware's number for it, the BAID */
+    ULONG Head;                 /* the next sequence number for the system */
+    ULONG Size;
+    ULONG Stored;
+    IWLBE_HELD *Held[IWLBE_WINDOW];     /* by sequence number; the parts of an A-MSDU share one */
+} IWLBE_SESSION;
+
+typedef enum { IwlBeSessionKeep, IwlBeSessionStart, IwlBeSessionStop } IWLBE_SESSION_CHANGE;
+
+typedef struct
+{
+    IWLBE_SESSION_CHANGE Change;
+    UCHAR Token;
+    USHORT Parameters;
+    USHORT Start;
+} IWLBE_SESSION_REQUEST;
 
 typedef struct
 {
@@ -262,14 +317,16 @@ typedef struct
     IWLBE_FREE_BUFFER *FreeRing;
     const IWLBE_USED_BUFFER *UsedRing;
     const volatile USHORT *RxClosed;
-    const UCHAR *RxBuffers;
-    ULONGLONG RxBuffersAddress;
+    const UCHAR *RxBuffers[IWLBE_RX_BLOCKS];
+    ULONGLONG RxBuffersAddress[IWLBE_RX_BLOCKS];
     volatile LONG RxRequests;   /* who raises it from 0 reads the ring until it is 0 again, and owns the Rx fields below */
     ULONG RxRead;
     ULONG RxWrite;              /* counts on past the ring's size */
     ULONG RxDoorbell;
     BOOLEAN RxFragmented;       /* the packet being read continues in the next buffer */
-    ULONG RxLastSequence;       /* of the last unicast data frame, 0x10000 = none */
+    ULONG RxLastSequence[IWLBE_TIDS + 1];   /* of the last unicast data frame by TID, then without one; 0x10000 = none */
+    UCHAR RxLastPart[IWLBE_TIDS + 1];       /* and its place in an A-MSDU */
+    IWLBE_SESSION Sessions[IWLBE_TIDS];
     ULONG SessionStarted;       /* the last session protection that started */
     UCHAR RxPacket[IWLBE_RX_BUFFER_SIZE + 64];  /* a packet put together for iwl7000's code */
 
@@ -281,6 +338,17 @@ typedef struct
     volatile LONG CommandDone;
     ULONG ResponseLength;
     UCHAR Response[IWLBE_RESPONSE_MAX];
+
+    /* The session that the command in flight changes; the reader of the ring does it when the answer arrives */
+    ULONG SessionTid;
+    ULONG SessionStart;
+    ULONG SessionSize;          /* 0 = the session ends */
+
+    NDIS_HANDLE SessionWork;
+    NDIS_SPIN_LOCK SessionLock; /* the three below */
+    IWLBE_SESSION_REQUEST SessionRequests[IWLBE_TIDS];
+    BOOLEAN SessionsOpen;       /* requests are taken */
+    BOOLEAN SessionWorkBusy;
 
     NDIS_SPIN_LOCK TxLock;      /* Queues and TxSequence */
     IWLBE_QUEUE Queues[IwlBeQueues];
@@ -307,9 +375,16 @@ typedef struct
     ULONG BasicRates;
     ULONG Capability;
     BOOLEAN CtsProtection;
+    IWLBE_PEER Peer;
+    BOOLEAN Agreed;             /* the access point took the association, so Peer counts */
     ULONG Keys;                 /* bit n: group key n, bit n + 4: pairwise key n */
     volatile LONG SessionId;    /* the last session protection asked for */
+    volatile LONG Answer;       /* the association response has: bit 0 QoS, bit n the abilities of IWLBE_MODE n */
     volatile LONG NewCountry;   /* a country code whose rules to get, its source << 16, or 0 */
+
+    BOOLEAN FastRates;          /* the setting that allows more than the legacy rates */
+    BOOLEAN Modes[3];           /* the card allows IWLBE_MODE n */
+    ULONG Streams;
 
     const CHAR *Step;           /* what was being done, for the report */
     ULONG LastCommand;          /* for the report */
@@ -319,7 +394,7 @@ typedef struct
     ULONG Cpu[4];               /* where the card's processors were when the firmware did not answer */
 
     ULONG DmaBlocks;
-    IWLBE_DMA_BLOCK Dma[(IwlBeParts + 1) * IWLBE_MAX_SECTIONS + 20];
+    IWLBE_DMA_BLOCK Dma[(IwlBeParts + 1) * IWLBE_MAX_SECTIONS + 30];
 } IWLBE_DEVICE;
 C_ASSERT(FIELD_OFFSET(IWLBE_DEVICE, Wlan) == 0);
 
@@ -345,3 +420,5 @@ VOID IwlBeReclaim(_Inout_ IWLBE_DEVICE *Dev, _In_ ULONG QueueId, _In_ ULONG Inde
 NDIS_STATUS IwlBeConfigure(_Inout_ IWLBE_DEVICE *Dev, _In_ const IWLBE_FIRMWARE *Firmware);
 VOID IwlBeHandlePacket(_Inout_ IWLBE_DEVICE *Dev, _In_reads_bytes_(Length) const UCHAR *Packet, _In_ ULONG Length);
 VOID IwlBeFail(_Inout_ IWLBE_DEVICE *Dev);
+VOID IwlBeCloseSessions(_Inout_ IWLBE_DEVICE *Dev);
+VOID IwlBeDropHeldFrames(_Inout_ IWLBE_DEVICE *Dev);

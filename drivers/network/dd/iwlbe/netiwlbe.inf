@@ -33,6 +33,7 @@ CopyFiles       = iwl.CopyFiles
 AddService = iwlbe, 2, iwl.Service, iwl.EventLog
 
 [iwl.reg]
+HKR, ,                   FastRates, 0x00010001, 1
 HKR, ,                   *IfType,    0x00010001, 71
 HKR, ,                   *MediaType, 0x00010001, 16
 HKR, ,                   *PhysicalMediaType, 0x00010001, 9

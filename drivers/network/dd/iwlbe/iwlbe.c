@@ -111,11 +111,11 @@ IwlBeReport(_In_ IWLBE_DEVICE *Dev, _In_ NDIS_STATUS Result)
 
     if (!NT_SUCCESS(RtlStringCbPrintfW(Text, sizeof(Text),
             L"%S %S (0x%08lx); card %S, revision %08lx, radio %08lx, cnv %08lx, crf %08lx, radio switch %S; "
-            L"firmware status %04x, sku %08lx %08lx %08lx, data %lu, last command %04lx, interrupts %ld, country %04x; address %02x-%02x-%02x-%02x-%02x-%02x; processors %08lx %08lx %08lx %08lx",
+            L"firmware status %04x, sku %08lx %08lx %08lx, data %lu, last command %04lx, interrupts %ld, country %04x, fast rates %S; address %02x-%02x-%02x-%02x-%02x-%02x; processors %08lx %08lx %08lx %08lx",
             Result == NDIS_STATUS_SUCCESS ? "OK," : "FAILED while", Dev->Step, Result,
             Dev->Name[0] ? Dev->Name : "unknown", Dev->Wlan.HwRev, Dev->RfId, Dev->CnvId, Dev->CrfId, Dev->RadioAllowed ? "on" : "off",
             Dev->Alive.Status, Dev->Alive.SkuId[0], Dev->Alive.SkuId[1], Dev->Alive.SkuId[2],
-            Dev->PnvmChunks, Dev->LastCommand, Dev->Interrupts, Dev->Wlan.Mcc,
+            Dev->PnvmChunks, Dev->LastCommand, Dev->Interrupts, Dev->Wlan.Mcc, Dev->FastRates ? "on" : "off",
             Dev->Wlan.MacAddress[0], Dev->Wlan.MacAddress[1], Dev->Wlan.MacAddress[2], Dev->Wlan.MacAddress[3], Dev->Wlan.MacAddress[4], Dev->Wlan.MacAddress[5],
             Dev->Cpu[0], Dev->Cpu[1], Dev->Cpu[2], Dev->Cpu[3])))
     {
@@ -138,6 +138,31 @@ IwlBeReport(_In_ IWLBE_DEVICE *Dev, _In_ NDIS_STATUS Result)
     NdisCloseConfiguration(Configuration);
 }
 
+/* The FastRates value in the registry: 0 keeps to the legacy rates, to tell whether a fault comes from the newer ones */
+static
+BOOLEAN
+IwlBeReadFastRates(_In_ NDIS_HANDLE AdapterHandle)
+{
+    NDIS_STRING Keyword = RTL_CONSTANT_STRING(L"FastRates");
+    PNDIS_CONFIGURATION_PARAMETER Parameter;
+    NDIS_CONFIGURATION_OBJECT Object;
+    NDIS_HANDLE Configuration;
+    NDIS_STATUS Status;
+    BOOLEAN Allowed;
+
+    Object.Header.Type = NDIS_OBJECT_TYPE_CONFIGURATION_OBJECT;
+    Object.Header.Revision = NDIS_CONFIGURATION_OBJECT_REVISION_1;
+    Object.Header.Size = NDIS_SIZEOF_CONFIGURATION_OBJECT_REVISION_1;
+    Object.NdisHandle = AdapterHandle;
+    Object.Flags = 0;
+    if (NdisOpenConfigurationEx(&Object, &Configuration) != NDIS_STATUS_SUCCESS)
+        return TRUE;
+    NdisReadConfiguration(&Status, &Parameter, Configuration, &Keyword, NdisParameterInteger);
+    Allowed = Status != NDIS_STATUS_SUCCESS || Parameter->ParameterData.IntegerData != 0;
+    NdisCloseConfiguration(Configuration);
+    return Allowed;
+}
+
 /* Everything IwlBeInitializeEx took, also when it did not get all of it. The card is stopped. */
 static
 VOID
@@ -153,6 +178,9 @@ IwlBeRelease(_In_ IWLBE_DEVICE *Dev)
     if (Wlan->InterruptHandle)
         NdisMDeregisterInterruptEx(Wlan->InterruptHandle);
     IwlBeFreeDma(Dev);
+    IwlBeDropHeldFrames(Dev);
+    if (Dev->SessionWork)
+        NdisFreeIoWorkItem(Dev->SessionWork);
     if (Wlan->RxNblPool)
         NdisFreeNetBufferListPool(Wlan->RxNblPool);
     if (Wlan->Fw)
@@ -165,6 +193,7 @@ IwlBeRelease(_In_ IWLBE_DEVICE *Dev)
     NdisFreeSpinLock(&Wlan->NicLock);
     NdisFreeSpinLock(&Wlan->Tx.BssLock);
     NdisFreeSpinLock(&Dev->TxLock);
+    NdisFreeSpinLock(&Dev->SessionLock);
     RtlSecureZeroMemory(Dev, sizeof(*Dev));
     ExFreePoolWithTag(Dev, IWLBE_TAG);
 }
@@ -179,6 +208,7 @@ IwlBeHaltEx(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ NDIS_HALT_ACTION HaltA
     UNREFERENCED_PARAMETER(HaltAction);
 
     IwlStopScanThread(&Dev->Wlan);
+    IwlBeCloseSessions(Dev);
     if (Dev->Owned)
         IwlBeStop(Dev);
     /* The system still holds frames, whose pool must outlive them */
@@ -214,11 +244,12 @@ IwlBeInitializeEx(
     Wlan = &Dev->Wlan;
     Wlan->AdapterHandle = MiniportAdapterHandle;
     Wlan->RadioOn = TRUE;
-    Dev->RxLastSequence = 0x10000;
+    Dev->FastRates = IwlBeReadFastRates(MiniportAdapterHandle);
     NdisAllocateSpinLock(&Wlan->Lock);
     NdisAllocateSpinLock(&Wlan->NicLock);
     NdisAllocateSpinLock(&Wlan->Tx.BssLock);
     NdisAllocateSpinLock(&Dev->TxLock);
+    NdisAllocateSpinLock(&Dev->SessionLock);
     KeInitializeEvent(&Wlan->KeyDone, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Wlan->ScanEvent, SynchronizationEvent, FALSE);
 
@@ -276,7 +307,8 @@ IwlBeInitializeEx(
     Pool.ContextSize = IWL_RX_NBL_CONTEXT_SIZE;
     Wlan->RxNblPool = NdisAllocateNetBufferListPool(MiniportAdapterHandle, &Pool);
     Wlan->Fw = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Wlan->Fw), IWLBE_TAG);
-    if (!Wlan->RxNblPool || !Wlan->Fw)
+    Dev->SessionWork = NdisAllocateIoWorkItem(MiniportAdapterHandle);
+    if (!Wlan->RxNblPool || !Wlan->Fw || !Dev->SessionWork)
     {
         Status = NDIS_STATUS_RESOURCES;
         goto Fail;

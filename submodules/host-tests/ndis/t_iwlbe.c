@@ -53,8 +53,10 @@ static struct
     ULONG Sku;
     ULONG Answers;              /* how many commands are answered before the firmware hangs */
     BOOLEAN Unordered;          /* other messages come before the answer to a command */
-    BOOLEAN NoAck, RefuseAuth, Hidden, NoQueue;
-    ULONG Channel;
+    BOOLEAN NoAck, RefuseAuth, Hidden, NoQueue, Open, SpeedsOff, NoSession;
+    ULONG Channel, Skus, Widths;        /* abilities in the card's memory, and the widths its channels may have */
+    UCHAR Offer[128], Grant[128];       /* the access point's elements for the newer rates in its beacon and its answer */
+    ULONG OfferLength, GrantLength;
 } Card;
 
 /* The firmware */
@@ -64,13 +66,17 @@ static struct
 {
     ULONG CommandRead, FreeRead, FreeWrite, UsedWrite, Commands, Sleeps;
     BOOLEAN Pnvm, Mac, Link, LinkActive, Phy, Station, Session, Flushed;
-    ULONG Aid, MacAid, Keys;
+    ULONG Aid, MacAid, Keys, Width, Control, Sessions;
     struct { ULONG Id, Tid, Read, Done; ULONGLONG Ring, ByteCounts; } Queue[2];
 } Fw;
 static struct { ULONG Id, Length; UCHAR Data[2048]; } Log[512];
 static ULONG Logged;
 static UCHAR Sent[IWL_TX_SLOT_SIZE];
-static ULONG SentLength, SentFlags, SentFrames, SentQueue, LastSequence;
+static ULONG SentLength, SentFlags, SentFrames, SentQueue, LastSequence[2], SentHeader;
+static UCHAR Joined[512];
+static ULONG JoinedLength;
+static ULONG FrameOrder = 0x7F000000;   /* of the next frame that arrives: the firmware's ordering, and its place in an A-MSDU */
+static UCHAR FramePart;
 
 /* The system */
 static IWLBE_DEVICE *Device;
@@ -82,7 +88,10 @@ static ULONG Indicated[64], IndicatedCount, ReceivedLength, ReceivedFrames, Comp
 static UCHAR Received[2048];
 static BOOLEAN KeepReceived;
 static PNET_BUFFER_LIST Kept;
-static LONG Pools, InterruptRegistered;
+static LONG Pools, InterruptRegistered, WorkItems;
+static NDIS_IO_WORKITEM_ROUTINE Work;
+static CHAR Order[256];                 /* the first payload byte of the frames that the system got */
+static ULONG Ordered;
 
 static const UCHAR Bssid[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01 };
 static const UCHAR Own[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }, Burned[6] = { 0x06, 0x00, 0xAA, 0xBB, 0xCC, 0xDD };
@@ -274,6 +283,10 @@ static VOID ReceiveFrame(const UCHAR *Frame, ULONG Length, UCHAR Channel, ULONG 
     Packet[40] = 50;
     Packet[41] = 45;
     Packet[42] = Channel;
+    Packet[4] = FramePart;
+    IwlPut32(Packet + 16, FrameOrder);
+    FrameOrder = 0x7F000000;
+    FramePart = 0;
     IwlPut32(Packet + 44, 0x1000);
     memcpy(Packet + 64, Frame, Length);
     Receive(0xC1, 0, 0x8000, Packet, 64 + Length);
@@ -285,7 +298,7 @@ static VOID ReceiveBeacon(const UCHAR *Address, const char *Name, UCHAR Channel,
     static const UCHAR Rates5[] = { 1, 8, 0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108 };
     static const UCHAR Tim[] = { 5, 4, 0, 3, 0, 0 };
     static const UCHAR Rsn[] = { 48, 20, 1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 2, 0, 0 };
-    UCHAR Frame[256] = { 0x80 }, *End = Frame + 36;
+    UCHAR Frame[512] = { 0x80 }, *End = Frame + 36;
 
     memset(Frame + 4, 0xFF, 6);
     memcpy(Frame + 10, Address, 6);
@@ -300,6 +313,8 @@ static VOID ReceiveBeacon(const UCHAR *Address, const char *Name, UCHAR Channel,
     End = mempcpy(End, Tim, sizeof(Tim));
     if (Secure)
         End = mempcpy(End, Rsn, sizeof(Rsn));
+    if (!memcmp(Address, Bssid, 6))
+        End = mempcpy(End, Card.Offer, Card.OfferLength);
     ReceiveFrame(Frame, (ULONG)(End - Frame), Channel, 3, 0, 0);
 }
 
@@ -308,7 +323,7 @@ static VOID ReceiveNetworks(VOID)
     static const UCHAR Other[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02 };
 
     if (!Card.Hidden)
-        ReceiveBeacon(Bssid, "home", (UCHAR)Card.Channel, TRUE);
+        ReceiveBeacon(Bssid, "home", (UCHAR)Card.Channel, !Card.Open);
     ReceiveBeacon(Other, "cafe", 11, FALSE);
 }
 
@@ -316,7 +331,7 @@ static VOID ReceiveNetworks(VOID)
 static VOID AccessPoint(const UCHAR *Frame, ULONG Length)
 {
     static const UCHAR Rates[] = { 1, 4, 0x82, 0x84, 0x8B, 0x96 };
-    UCHAR Answer[36] = {0};
+    UCHAR Answer[36 + sizeof(Card.Grant)] = {0};
 
     memcpy(Answer + 4, Own, 6);
     memcpy(Answer + 10, Bssid, 6);
@@ -334,7 +349,11 @@ static VOID AccessPoint(const UCHAR *Frame, ULONG Length)
         Answer[28] = 5;
         Answer[29] = 0xC0;
         memcpy(Answer + 30, Rates, sizeof(Rates));
-        ReceiveFrame(Answer, sizeof(Answer), (UCHAR)Card.Channel, 3, 0, 0);
+        memcpy(Answer + 36, Card.Grant, Card.GrantLength);
+        HOST_CHECK(Length <= sizeof(Joined));
+        memcpy(Joined, Frame, Length);
+        JoinedLength = Length;
+        ReceiveFrame(Answer, 36 + Card.GrantLength, (UCHAR)Card.Channel, 3, 0, 0);
     }
 }
 
@@ -368,7 +387,7 @@ static ULONG Gather(const UCHAR *Descriptor, PUCHAR Out, ULONG Size)
 
 static VOID Transmit(ULONG Id, ULONG WritePointer)
 {
-    ULONG Use = Id == QUEUE_A ? 0 : 1, Index, Total;
+    ULONG Use = Id == QUEUE_A ? 0 : 1, Index, Total, Pad, Qos;
     UCHAR Data[IWL_TX_SLOT_SIZE];
     const UCHAR *Descriptor;
 
@@ -380,18 +399,24 @@ static VOID Transmit(ULONG Id, ULONG WritePointer)
         Total = Gather(Descriptor, Data, sizeof(Data));
         HOST_CHECK(IwlGet16(Descriptor) == 3 && Total > 32 + 24);
         HOST_CHECK(Data[0] == 0x1C && !Data[1] && IwlGet16(Data + 2) == ((Id & 0x1F) << 8 | Index));
-        HOST_CHECK(IwlGet16(Data + 4) == Total - 32 && IwlGet32(Data + 8) == 12 << 8);
-        HOST_CHECK(((PUSHORT)FromPa(Fw.Queue[Use].ByteCounts, 8192))[Index] == Total - 32);
-        SentLength = Total - 32;
-        memcpy(Sent, Data + 32, SentLength);
+        Qos = (Data[32] & 0x8C) == 0x88;
+        Pad = Qos ? 2 : 0;
+        SentHeader = Qos ? 26 : 24;
+        SentLength = Total - 32 - Pad;
+        HOST_CHECK(IwlGet16(Data + 4) == SentLength && IwlGet32(Data + 8) == (Qos ? 13 << 8 | 1 << 13 : 12 << 8));
+        HOST_CHECK(((PUSHORT)FromPa(Fw.Queue[Use].ByteCounts, 8192))[Index] == SentLength);
+        HOST_CHECK(IwlGet16(Descriptor + 2) + IwlGet16(Descriptor + 12) == 32 + SentHeader + Pad);
+        memcpy(Sent, Data + 32, SentHeader);
+        memcpy(Sent + SentHeader, Data + 32 + SentHeader + Pad, SentLength - SentHeader);
+        HOST_CHECK(!Qos || (!IwlGet16(Sent + 24) && Card.GrantLength));
         SentFlags = IwlGet16(Data + 6);
         SentQueue = Id;
         HOST_CHECK(!!(Sent[1] & 0x40) == !(SentFlags & 2));
-        HOST_CHECK(!(SentFlags & 2) || !(Fw.Keys & 0xF0) || (Sent[0] & 0x0C) != 0x08 || !memcmp(Sent + 24, IwlEapolSnap, 8));
+        HOST_CHECK(!(SentFlags & 2) || !(Fw.Keys & 0xF0) || (Sent[0] & 0x0C) != 0x08 || !memcmp(Sent + SentHeader, IwlEapolSnap, 8));
         HOST_CHECK((Sent[0] & 0x0C) == (Use ? 0x08 : 0x00));
-        HOST_CHECK(SentFrames == 0 || IwlGet16(Sent + 22) == ((LastSequence + 0x10) & 0xFFF0));
+        HOST_CHECK(LastSequence[Qos] == MAXULONG || IwlGet16(Sent + 22) == ((LastSequence[Qos] + 0x10) & 0xFFF0));
         HOST_CHECK(Fw.LinkActive && Fw.Station && (Fw.Session || Fw.MacAid || Sent[0] == 0xC0));
-        LastSequence = IwlGet16(Sent + 22);
+        LastSequence[Qos] = IwlGet16(Sent + 22);
         SentFrames++;
         Fw.Queue[Use].Read = (Fw.Queue[Use].Read + 1) & 0xFFFF;
         if (!Card.NoAck)
@@ -411,12 +436,13 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
         case 0x16A: HOST_CHECK(Length == 28 && IwlGet32(Data) == 0x00330018 && IwlGet32(Data + 4)); break;
         case 0xC02:
             HOST_CHECK(Length == 4);
+            IwlPut32(Response + 8, Card.Skus);
             IwlPut32(Response + 12, 3);
             IwlPut32(Response + 16, 3);
             IwlPut32(Response + 20, 1);
             IwlPut32(Response + 24, 110);
             for (i = 0; i < 110; i++)
-                IwlPut32(Response + 28 + 4 * i, 0x0B);
+                IwlPut32(Response + 28 + 4 * i, 0x0B | Card.Widths);
             return 488;
         case 0x198: HOST_CHECK(Length == 4 && IwlGet32(Data) == 3); break;
         case 0x19B: HOST_CHECK(Length == 8); break;
@@ -430,7 +456,7 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
             IwlPut32(Response + 20, 110);
             /* Channel 13 is not allowed, and on 5 GHz a station only listens */
             for (i = 0; i < 110; i++)
-                IwlPut32(Response + 24 + 4 * i, i == 12 ? 0 : i < 14 ? 0x0B : 0x03);
+                IwlPut32(Response + 24 + 4 * i, i == 12 ? 0 : (i < 14 ? 0x0B : 0x03) | Card.Widths);
             return 24 + 4 * 110;
         case 0x1A9: HOST_CHECK(Length == 20 && Fw.Mac && IwlGet16(Data + 6) >= 25); break;
         case 0x308:
@@ -454,6 +480,9 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
         case 0x108:
             HOST_CHECK(Length == 32 && !Fw.LinkActive && IwlGet32(Data + 4) == (Fw.Phy ? 2 : 1));
             HOST_CHECK(IwlGet32(Data + 8) == Card.Channel && Data[12] == (Card.Channel <= 14));
+            HOST_CHECK((Fw.Phy || !Data[13]) && IwlGet32(Data + 28) == (Data[14] ^ 4));
+            Fw.Width = Data[13];
+            Fw.Control = Data[14];
             Fw.Phy = TRUE;
             break;
         case 0x305:
@@ -467,10 +496,24 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
             Fw.Aid = IwlGet32(Data + 28);
             break;
         case 0x30C:
-            HOST_CHECK(Length == 4 && Fw.Station && !Fw.Keys && !Fw.Queue[0].Id && !Fw.Queue[1].Id);
+            HOST_CHECK(Length == 4 && Fw.Station && !Fw.Keys && !Fw.Sessions && !Fw.Queue[0].Id && !Fw.Queue[1].Id);
             Fw.Station = FALSE;
             break;
-        case 0x50F: HOST_CHECK(Length == 44 && Fw.Station && Data[10] == 3 && IwlGet16(Data + 14)); break;
+        case 0x50F: HOST_CHECK(Length == 44 && Fw.Station && Data[10] == 3 && IwlGet16(Data + 14) && Data[8] <= Fw.Width); break;
+        case 0x516:
+            HOST_CHECK(Length == 16 && Fw.Station && Fw.Aid && IwlGet32(Data + 4) == 1 << IWL_AP_STA_ID && Data[8] < 8);
+            i = 1 << Data[8];
+            HOST_CHECK(!!(Fw.Sessions & i) == (IwlGet32(Data) == 2));
+            if (IwlGet32(Data) == 2)
+            {
+                Fw.Sessions &= ~i;
+                break;
+            }
+            HOST_CHECK(!IwlGet32(Data) && IwlGet16(Data + 14) && IwlGet16(Data + 14) <= 64);
+            IwlPut32(Response, Card.NoSession ? 0xFFFFFFFF : 3 + Data[8]);
+            if (!Card.NoSession)
+                Fw.Sessions |= i;
+            break;
         case 0x517:
             HOST_CHECK(Length == 36 && Fw.Station && Data[4] == 1 << IWL_AP_STA_ID);
             Use = Data[8] == 15 ? 0 : 1;
@@ -686,7 +729,7 @@ VOID NTAPI NdisMSleep(ULONG Microseconds)
     HOST_CHECK(HostIrql == PASSIVE_LEVEL);
     HostSetInterruptTime(HostGetInterruptTime() + Microseconds * 10);
     if (Fw.LinkActive && ++Fw.Sleeps % 50 == 0 && !Card.Dead && Fw.Commands <= Card.Answers)
-        ReceiveBeacon(Bssid, "home", (UCHAR)Card.Channel, TRUE);
+        ReceiveBeacon(Bssid, "home", (UCHAR)Card.Channel, !Card.Open);
     /* The system gives a frame back only after the card has stopped */
     if (Kept && !Device->Owned)
     {
@@ -694,6 +737,23 @@ VOID NTAPI NdisMSleep(ULONG Microseconds)
         Kept = NULL;
     }
     Interrupt();
+    /* The system's worker runs while the driver's own thread sleeps outside a command */
+    if (Work && !Device->CommandBusy)
+    {
+        NDIS_IO_WORKITEM_ROUTINE Routine = Work;
+
+        Work = NULL;
+        Routine(Device, &WorkItems);
+    }
+}
+
+NDIS_HANDLE NTAPI NdisAllocateIoWorkItem(NDIS_HANDLE Adapter) { WorkItems++; return &WorkItems; }
+VOID NTAPI NdisFreeIoWorkItem(NDIS_HANDLE Item) { HOST_CHECK(!Work); WorkItems--; }
+
+VOID NTAPI NdisQueueIoWorkItem(NDIS_HANDLE Item, NDIS_IO_WORKITEM_ROUTINE Routine, PVOID Context)
+{
+    HOST_CHECK(Item == &WorkItems && !Work && Context == Device);
+    Work = Routine;
 }
 
 NDIS_STATUS NTAPI NdisMRegisterInterruptEx(NDIS_HANDLE Adapter, NDIS_HANDLE Context, PNDIS_MINIPORT_INTERRUPT_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle)
@@ -765,6 +825,8 @@ VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE Adapter, PNET_BUFFER_L
     ReceivedLength = NET_BUFFER_DATA_LENGTH(Buffer);
     memcpy(Received, MmGetSystemAddressForMdlSafe(NET_BUFFER_CURRENT_MDL(Buffer), LowPagePriority), ReceivedLength);
     ReceivedFrames++;
+    if (Ordered < sizeof(Order) - 1)
+        Order[Ordered++] = (CHAR)Received[32];
     if (KeepReceived)
     {
         HOST_CHECK(!Kept);
@@ -901,6 +963,15 @@ NDIS_STATUS NTAPI NdisOpenConfigurationEx(PNDIS_CONFIGURATION_OBJECT Object, PND
     return NDIS_STATUS_SUCCESS;
 }
 
+VOID NTAPI NdisReadConfiguration(PNDIS_STATUS Status, PNDIS_CONFIGURATION_PARAMETER *Value, NDIS_HANDLE Configuration, PNDIS_STRING Keyword, NDIS_PARAMETER_TYPE Type)
+{
+    static NDIS_CONFIGURATION_PARAMETER Off = { NdisParameterInteger };
+
+    HOST_CHECK(Type == NdisParameterInteger && Keyword->Length == 18 && Keyword->Buffer[0] == 'F');
+    *Value = &Off;
+    *Status = Card.SpeedsOff ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE;
+}
+
 VOID NTAPI NdisWriteConfiguration(PNDIS_STATUS Status, NDIS_HANDLE Configuration, PNDIS_STRING Keyword, PNDIS_CONFIGURATION_PARAMETER Value)
 {
     ULONG i;
@@ -962,6 +1033,10 @@ static VOID NewCard(VOID)
     Card.Sku = 0x51120;
     Card.Answers = MAXULONG;
     Card.Channel = 6;
+    Card.Skus = 0x0F;
+    Work = NULL;
+    LastSequence[0] = LastSequence[1] = MAXULONG;
+    Ordered = 0;
     memset(&Fw, 0, sizeof(Fw));
     Logged = SentFrames = IndicatedCount = ReceivedFrames = CompletedLists = 0;
     KeepReceived = FALSE;
@@ -991,7 +1066,7 @@ static BOOLEAN Start(VOID)
 /* Nothing may stay behind and the card must be quiet */
 static VOID CheckGone(VOID)
 {
-    HOST_CHECK(!SharedBlocks && !Mappings && !DmaHandles && !Pools && !InterruptRegistered && !HostObjectReferences);
+    HOST_CHECK(!SharedBlocks && !Mappings && !DmaHandles && !Pools && !InterruptRegistered && !HostObjectReferences && !WorkItems && !Work);
     HOST_CHECK_MSG(HostPoolAllocations - HostPoolFrees == PoolBefore, "%u pool blocks stay", HostPoolAllocations - HostPoolFrees - PoolBefore);
     HOST_CHECK(!DmaActive && !Booted && !Csr[0x0C / 4] && !EarlyDoorbells && HostIrql == PASSIVE_LEVEL);
 }
@@ -1046,7 +1121,7 @@ static BOOLEAN Connect(VOID)
 {
     memcpy(Device->Wlan.DesiredSsid, "home", 4);
     Device->Wlan.DesiredSsidLength = 4;
-    Device->Wlan.AuthAlgorithm = DOT11_AUTH_ALGO_RSNA_PSK;
+    Device->Wlan.AuthAlgorithm = Card.Open ? DOT11_AUTH_ALGO_80211_OPEN : DOT11_AUTH_ALGO_RSNA_PSK;
     HOST_CHECK(Oid(NdisRequestSetInformation, OID_DOT11_CONNECT_REQUEST, NULL, 0) == NDIS_STATUS_SUCCESS);
     return Device->Wlan.MlmeState == IWL_MLME_CONNECTED;
 }
@@ -1090,7 +1165,7 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     IwlBeSendLists(Device, &Memory.List, 0, 0);
     HOST_CHECK(CompletedLists == Before + 1);
     if (NET_BUFFER_LIST_STATUS(&Memory.List) == NDIS_STATUS_SUCCESS)
-        HOST_CHECK(SentLength == Length && !memcmp(Sent + 24, Frame + 24, Length - 24) && !memcmp(Sent + 4, Frame + 4, 18) && SentQueue == QUEUE_B);
+        HOST_CHECK(SentLength - SentHeader == Length - 24 && !memcmp(Sent + SentHeader, Frame + 24, Length - 24) && !memcmp(Sent + 4, Frame + 4, 18) && SentQueue == QUEUE_B);
     IoFreeMdl(First);
     IoFreeMdl(Second);
     return NET_BUFFER_LIST_STATUS(&Memory.List);
@@ -1223,13 +1298,13 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
     }
     Card.NoAck = TRUE;
     for (i = 0; Send(FALSE, 100) == NDIS_STATUS_SUCCESS; i++)
-        HOST_CHECK(i < 64);
-    HOST_CHECK(i == 64);
+        HOST_CHECK(i < 128);
+    HOST_CHECK(i == 128);
     Acknowledge(1, (Fw.Queue[1].Read - 10) & 0xFFFF);
     Interrupt();
     for (i = 0; Send(FALSE, 100) == NDIS_STATUS_SUCCESS; i++)
-        HOST_CHECK(i < 54);
-    HOST_CHECK(i == 54);
+        HOST_CHECK(i < 118);
+    HOST_CHECK(i == 118);
 
     /* New keys replace the old ones, and a scan does not end the connection */
     Card.NoAck = FALSE;
@@ -1281,9 +1356,385 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
     Halt();
 }
 
+/* An access point with WMM, and with 802.11n and 802.11ac when Ht and Vht are not 0 */
+static VOID OfferSpeeds(ULONG Ht, ULONG Mode, ULONG Protection, ULONG Vht, UCHAR VhtMode, UCHAR Center)
+{
+    static const UCHAR Wmm[] = { 0xDD, 24, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x80, 0x00,
+                                 0x03, 0xA4, 0, 0, 0x27, 0xA5, 0, 0, 0x42, 0x43, 0x5E, 0, 0x62, 0x32, 0x2F, 0 };
+    PUCHAR End = mempcpy(Card.Offer, Wmm, sizeof(Wmm));
+
+    if (Ht)
+    {
+        UCHAR HtInfo[28] = { 45, 26, (UCHAR)Ht, (UCHAR)(Ht >> 8), 0x17, 0xFF, 0xFF };
+        UCHAR HtMode[24] = { 61, 22, (UCHAR)Card.Channel, (UCHAR)Mode, (UCHAR)Protection };
+
+        End = mempcpy(mempcpy(End, HtInfo, 28), HtMode, 24);
+    }
+    if (Vht)
+    {
+        UCHAR VhtInfo[14] = { 191, 12, (UCHAR)Vht, (UCHAR)(Vht >> 8), (UCHAR)(Vht >> 16), (UCHAR)(Vht >> 24), 0xFA, 0xFF, 0, 0, 0xFA, 0xFF };
+        UCHAR VhtUse[7] = { 192, 5, VhtMode, Center };
+
+        End = mempcpy(mempcpy(End, VhtInfo, 14), VhtUse, 7);
+    }
+    Card.OfferLength = Card.GrantLength = (ULONG)(End - Card.Offer);
+    memcpy(Card.Grant, Card.Offer, Card.OfferLength);
+}
+
+#define HT_ALL      0x19EF
+#define VHT_ALL     0x038001B2      /* the longest frames and bundles, every coding, short guard intervals */
+#define WIDE        0x700           /* channels may have up to 80 MHz */
+
+static VOID OfferAll(VOID)
+{
+    Card.Channel = 36;
+    Card.Widths = WIDE;
+    OfferSpeeds(HT_ALL, 5, 0, VHT_ALL, 1, 42);
+}
+
+static const UCHAR *JoinElement(UCHAR Id, ULONG Size)
+{
+    ULONG i;
+
+    for (i = 28; i + 2 <= JoinedLength; i += 2 + Joined[i + 1])
+        if (Joined[i] == Id && Joined[i + 1] == Size)
+            return Joined + i + 2;
+    HOST_CHECK(i == JoinedLength);
+    return NULL;
+}
+
+/* What is agreed with different access points: IEEE 802.11 has the rates, struct iwl_tlc_config_cmd and the others the places */
+static VOID TestSpeeds(VOID)
+{
+    static const struct
+    {
+        ULONG Channel, Widths, Skus, Ht, Mode, Protection, Vht;
+        UCHAR VhtMode, Center;
+        ULONG Width, Control, RateMode, One, Two, Speed;
+    } Cases[] =
+    {
+        { 36, WIDE, 0x0F, HT_ALL, 5, 0, VHT_ALL, 1, 42, 2, 1, 2, 0x3FF, 0x3FF, 8666666 },
+        { 40, WIDE, 0x0F, HT_ALL, 7, 0, VHT_ALL, 1, 42, 2, 0, 2, 0x3FF, 0x3FF, 8666666 },
+        { 44, WIDE, 0x0F, HT_ALL, 5, 1, VHT_ALL, 3, 42, 2, 4, 2, 0x3FF, 0x3FF, 8666666 },
+        { 48, WIDE, 0x0F, HT_ALL, 7, 2, VHT_ALL, 2, 50, 2, 5, 2, 0x3FF, 0x3FF, 8666666 },
+        { 157, WIDE, 0x0F, HT_ALL, 5, 0, VHT_ALL, 1, 155, 2, 4, 2, 0x3FF, 0x3FF, 8666666 },
+        { 36, WIDE, 0x2F, HT_ALL, 5, 0, VHT_ALL, 1, 42, 2, 1, 2, 0x3FF, 0, 4333333 },      /* one stream */
+        { 36, WIDE, 0x07, HT_ALL, 5, 0, VHT_ALL, 1, 42, 1, 0, 1, 0xFF, 0xFF, 3000000 },    /* a card without 802.11ac */
+        { 36, WIDE, 0x03, HT_ALL, 5, 0, VHT_ALL, 1, 42, 0, 0, 0, 0, 0, 540000 },           /* or without either */
+        { 36, 0x300, 0x0F, HT_ALL, 5, 0, VHT_ALL, 1, 42, 1, 0, 2, 0x3FF, 0x3FF, 4000000 }, /* 80 MHz is not allowed */
+        { 36, 0x100, 0x0F, HT_ALL, 5, 0, VHT_ALL, 1, 42, 0, 0, 2, 0x1FF, 0x1FF, 1733333 }, /* nor 40 */
+        { 36, WIDE, 0x0F, HT_ALL, 5, 0, VHT_ALL, 1, 58, 1, 0, 2, 0x3FF, 0x3FF, 4000000 },  /* the 80 MHz are elsewhere */
+        { 36, WIDE, 0x0F, HT_ALL, 7, 0, VHT_ALL, 1, 42, 0, 0, 2, 0x1FF, 0x1FF, 1733333 },  /* on the side where no channel is */
+        { 36, WIDE, 0x0F, HT_ALL, 1, 0, VHT_ALL, 1, 42, 0, 0, 2, 0x1FF, 0x1FF, 1733333 },  /* only 20 MHz for now */
+        { 6, WIDE, 0x0F, HT_ALL, 5, 3, VHT_ALL, 1, 42, 1, 0, 1, 0xFF, 0xFF, 3000000 },     /* no 802.11ac at 2.4 GHz */
+        { 11, WIDE, 0x0F, HT_ALL, 7, 0, 0, 0, 0, 1, 4, 1, 0xFF, 0xFF, 3000000 },
+        { 11, WIDE, 0x0F, HT_ALL, 5, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 1444444 },
+        { 6, WIDE, 0x0F, 0x000C, 0, 2, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 1300000 },            /* no short guard interval */
+        { 6, WIDE, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 540000 },                        /* WMM only */
+    };
+    static const UCHAR BestEffort[8] = { 15, 0, 0xFF, 3, 3, 2 }, Background[8] = { 31, 0, 0xFF, 3, 7, 1 };
+    static const UCHAR Video[8] = { 7, 0, 15, 0, 2, 4, 0xC0, 0x0B }, Voice[8] = { 3, 0, 7, 0, 2, 8, 0xE0, 0x05 };
+    const UCHAR *Command, *Element;
+    ULONG i, Protect;
+
+    for (i = 0; i < RTL_NUMBER_OF(Cases); i++)
+    {
+        NewCard();
+        Card.Channel = Cases[i].Channel;
+        Card.Widths = Cases[i].Widths;
+        Card.Skus = Cases[i].Skus;
+        OfferSpeeds(Cases[i].Ht, Cases[i].Mode, Cases[i].Protection, Cases[i].Vht, Cases[i].VhtMode, Cases[i].Center);
+        HOST_CHECK(Start() && Connect());
+        HOST_CHECK_MSG(Fw.Width == Cases[i].Width && Fw.Control == Cases[i].Control, "case %u: width %u, position %u", i, Fw.Width, Fw.Control);
+        HOST_CHECK_MSG(Device->Wlan.LinkSpeed == Cases[i].Speed, "case %u: speed %u", i, (ULONG)Device->Wlan.LinkSpeed);
+
+        /* The full width only once the station is let in */
+        HOST_CHECK(!Last(0x50F)[8]);
+        HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+        Command = Last(0x50F);
+        HOST_CHECK(Command[8] == Cases[i].Width && Command[9] == Cases[i].RateMode);
+        HOST_CHECK_MSG(IwlGet32(Command + 16) == Cases[i].One && IwlGet32(Command + 28) == Cases[i].Two, "case %u: %x %x", i, IwlGet32(Command + 16), IwlGet32(Command + 28));
+        HOST_CHECK(IwlGet16(Command + 14) == (Card.Channel > 14 ? 0xFF0 : 0xFFF));
+        if (Cases[i].Ht == HT_ALL && Cases[i].RateMode)
+            HOST_CHECK(Command[11] == (Cases[i].RateMode == 2 ? 7 : 3) && IwlGet16(Command + 12) == (Cases[i].Two ? 3 : 2) &&
+                       IwlGet16(Command + 40) == (Cases[i].RateMode == 2 ? 11454 : 7935));
+
+        Command = Last(0x30A);
+        HOST_CHECK(IwlGet32(Command + 40) == !!Cases[i].Two && IwlGet32(Command + 64) == 128);
+        HOST_CHECK(IwlGet32(Command + 56) == (Cases[i].RateMode ? 5 : 0) && IwlGet32(Command + 60) == (Cases[i].RateMode == 2 ? 7 : Cases[i].RateMode ? 3 : 0));
+        Command = Last(0x309);
+        Protect = Cases[i].RateMode && ((Cases[i].Protection & 1) || (Cases[i].Protection == 2 && Cases[i].Width)) ? 6 : 0;
+        HOST_CHECK_MSG(IwlGet32(Command + 52) == (Protect | (Card.Channel <= 14)), "case %u: protection %x", i, IwlGet32(Command + 52));
+        HOST_CHECK(IwlGet32(Command + 56) == (Cases[i].RateMode ? 3 : 1));
+        HOST_CHECK(!memcmp(Command + 60, Background, 8) && !memcmp(Command + 68, BestEffort, 8) && !memcmp(Command + 76, Video, 8) && !memcmp(Command + 84, Voice, 8));
+
+        /* The request has just what is used afterwards */
+        HOST_CHECK((Element = JoinElement(0xDD, 7)) != NULL && !memcmp(Element, "\x00\x50\xF2\x02\x00\x01\x00", 7));
+        Element = JoinElement(45, 26);
+        HOST_CHECK(!Element == !Cases[i].RateMode);
+        if (Element)
+            HOST_CHECK(!(IwlGet16(Element) & 0x42) == !Cases[i].Width && !(IwlGet16(Element) & 0x800) && Element[3] == 0xFF && Element[4] == (Cases[i].Skus & 0x20 ? 0 : 0xFF));
+        Element = JoinElement(191, 12);
+        HOST_CHECK(!Element == (Cases[i].RateMode != 2));
+        if (Element)
+            HOST_CHECK(!(Element[0] & 0x0F) && IwlGet16(Element + 4) == (Cases[i].Skus & 0x20 ? 0xFFFE : 0xFFFA));
+
+        HOST_CHECK(Send(FALSE, 1500) == NDIS_STATUS_SUCCESS && SentHeader == 26);
+        Halt();
+    }
+
+    /* The access point does not grant them, it has no WMM, they are turned off, or the beacon was meant for the next channel */
+    for (i = 0; i < 5; i++)
+    {
+        NewCard();
+        OfferAll();
+        if (i == 0)
+            Card.GrantLength = 0;
+        else if (i == 1)
+            Card.GrantLength = 26;
+        else if (i == 2)
+            Card.Offer[0] = Card.Grant[0] = 0xDC;
+        else if (i == 3)
+            Card.SpeedsOff = TRUE;
+        else
+            Card.Offer[26 + 28 + 2] = 40;
+        HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+        HOST_CHECK(!Last(0x50F)[8] && !Last(0x50F)[9] && !IwlGet32(Last(0x50F) + 16) && Device->Wlan.LinkSpeed == 540000);
+        HOST_CHECK(IwlGet32(Last(0x309) + 56) == (i == 1 || i == 4) && !IwlGet32(Last(0x30A) + 60));
+        HOST_CHECK(!JoinElement(45, 26) == (i >= 2) && !JoinElement(0xDD, 7) == (i == 2 || i == 3));
+        HOST_CHECK(Send(FALSE, 1500) == NDIS_STATUS_SUCCESS && SentHeader == (i == 1 || i == 4 ? 26 : 24));
+        Halt();
+        Expect(i == 3 ? "fast rates off" : "fast rates on");
+    }
+
+    /* A network without a password: nothing waits for keys */
+    NewCard();
+    OfferAll();
+    Card.Open = TRUE;
+    HOST_CHECK(Start() && Connect());
+    HOST_CHECK(!IwlGet32(Last(0x30A) + 36) && Last(0x50F)[8] == 2);
+    HOST_CHECK(Send(FALSE, 1500) == NDIS_STATUS_SUCCESS && (SentFlags & 2) && !(Sent[1] & 0x40));
+    ReceiveData(0, 1, FALSE, 3, FALSE);
+    CheckReceived(1);
+    Halt();
+}
+
+/* A frame of the session for Tid. Part is its place in an A-MSDU, with 0x80 on the last. Again: sent again. */
+static VOID Bundled(ULONG Tid, ULONG Sequence, ULONG Next, ULONG Status, ULONG Old, UCHAR Part, CHAR Mark, BOOLEAN Again)
+{
+    UCHAR Frame[24 + 2 + 8 + 2 + 8 + 20 + 4] = { 0x88, Again ? 0x4A : 0x42 };
+
+    memcpy(Frame + 4, Own, 6);
+    memcpy(Frame + 10, Bssid, 6);
+    memcpy(Frame + 16, "\x02\x99\x99\x99\x99\x99", 6);
+    IwlPut16(Frame + 22, Sequence << 4);
+    Frame[24] = (UCHAR)(Tid | (Part ? 0x80 : 0));
+    memcpy(Frame + 36, IwlEapolSnap, 8);
+    Frame[42] = 0x08, Frame[43] = 0;
+    Frame[44] = Mark;
+    FrameOrder = Next | Sequence << 12 | (3 + Tid) << 24 | Old << 31;
+    FramePart = Part;
+    ReceiveFrame(Frame, sizeof(Frame), (UCHAR)Card.Channel, ENCRYPTED ^ Status, 2 << 4, 0x20 | (Part ? 0x40 : 0));
+    Interrupt();
+}
+
+static VOID CheckOrder(const char *Marks)
+{
+    Order[Ordered] = 0;
+    HOST_CHECK_MSG(!strcmp(Order, Marks), "the system got \"%s\" instead of \"%s\"", Order, Marks);
+    Ordered = 0;
+}
+
+static VOID ReceiveRequest(BOOLEAN Protected, UCHAR Action, ULONG Parameters, ULONG Start)
+{
+    UCHAR Frame[33] = { 0xD0, Protected ? 0x40 : 0 };
+
+    memcpy(Frame + 4, Own, 6);
+    memcpy(Frame + 10, Bssid, 6);
+    memcpy(Frame + 16, Bssid, 6);
+    Frame[24] = 3;
+    Frame[25] = Action;
+    if (Action == 0)
+    {
+        Frame[26] = 0x77;
+        IwlPut16(Frame + 27, Parameters);
+        IwlPut16(Frame + 31, Start << 4);
+    }
+    else
+    {
+        IwlPut16(Frame + 26, Parameters);
+    }
+    ReceiveFrame(Frame, Action ? 30 : 33, (UCHAR)Card.Channel, 3, 0, 0);
+    Interrupt();
+}
+
+static VOID AskSession(BOOLEAN Protected, UCHAR Action, ULONG Parameters, ULONG Start)
+{
+    ReceiveRequest(Protected, Action, Parameters, Start);
+    NdisMSleep(1);
+    HOST_CHECK(!Work);
+}
+
+static VOID CheckAnswer(ULONG Frames, ULONG Code, ULONG Parameters)
+{
+    HOST_CHECK(SentFrames == Frames && Sent[0] == 0xD0 && SentLength == 33 && SentQueue == QUEUE_A && !memcmp(Sent + 4, Bssid, 6) && !memcmp(Sent + 10, Own, 6));
+    HOST_CHECK_MSG(Sent[24] == 3 && Sent[25] == 1 && Sent[26] == 0x77 && IwlGet16(Sent + 27) == Code && IwlGet16(Sent + 29) == Parameters,
+                   "answer %u, parameters %x", IwlGet16(Sent + 27), IwlGet16(Sent + 29));
+}
+
+static VOID Release(BOOLEAN Bar, ULONG Id, ULONG Next)
+{
+    UCHAR Data[8] = {0};
+
+    if (Bar)
+        IwlPut32(Data + 4, Next | Id << 24);
+    else
+        IwlPut32(Data, Id | Next << 16);
+    Receive(Bar ? 0xC2 : 0xC3, 0, 0x8000, Data, Bar ? 8 : 4);
+    Interrupt();
+}
+
+#define PARAMETERS(Tid, Size)   (2 | (Tid) << 2 | (Size) << 6)
+
+/* Bundled frames arrive as iwl_mld_reorder has them: in order, once each, and a lost one holds the rest up only until the firmware says so */
+static VOID TestBundles(VOID)
+{
+    ULONG Frames, i;
+
+    NewCard();
+    OfferAll();
+    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+
+    Frames = SentFrames;
+    AskSession(TRUE, 0, PARAMETERS(0, 64), 100);
+    AskSession(FALSE, 0, PARAMETERS(9, 64), 100);
+    HOST_CHECK(SentFrames == Frames && !Fw.Sessions);
+    AskSession(FALSE, 0, PARAMETERS(0, 64) & ~2, 100);
+    CheckAnswer(++Frames, 38, PARAMETERS(0, 64) & ~2);
+    Card.NoSession = TRUE;
+    AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
+    CheckAnswer(++Frames, 37, PARAMETERS(0, 64));
+    HOST_CHECK(!Fw.Sessions);
+    Card.NoSession = FALSE;
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_SUCCESS);
+    Frames++;
+    AskSession(FALSE, 0, PARAMETERS(0, 256), 100);
+    CheckAnswer(++Frames, 0, PARAMETERS(0, 64));
+    HOST_CHECK(Fw.Sessions == 1 && IwlGet16(Last(0x516) + 12) == 100);
+    AskSession(FALSE, 0, PARAMETERS(5, 0), 4094);
+    CheckAnswer(++Frames, 0, PARAMETERS(5, 64));
+    HOST_CHECK(Fw.Sessions == 0x21);
+
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_SUCCESS);
+
+    /* In order, a gap that closes, a repeated and an old frame */
+    Bundled(0, 100, 101, 0, 0, 0, 'a', FALSE);
+    CheckOrder("a");
+    Bundled(0, 102, 101, 0, 0, 0, 'c', FALSE);
+    Bundled(0, 104, 101, 0, 0, 0, 'e', FALSE);
+    Bundled(0, 102, 101, 0x00400000, 0, 0, 'x', FALSE);
+    CheckOrder("");
+    Bundled(0, 101, 103, 0, 0, 0, 'b', FALSE);
+    CheckOrder("bc");
+    Bundled(0, 90, 103, 0, 1, 0, 'x', FALSE);
+    Bundled(0, 103, 105, 0, 0, 0, 'd', FALSE);
+    CheckOrder("de");
+
+    /* The other session has its own order, and its numbers start again */
+    Bundled(0, 106, 105, 0, 0, 0, 'g', FALSE);
+    Bundled(5, 4095, 4094, 0, 0, 0, '2', FALSE);
+    Bundled(5, 0, 4094, 0, 0, 0, '3', FALSE);
+    Bundled(5, 4094, 1, 0, 0, 0, '1', FALSE);
+    CheckOrder("123");
+
+    /* A lost frame: the firmware moves on by itself or as the access point asks */
+    Release(FALSE, 9, 107);
+    CheckOrder("");
+    Release(FALSE, 3, 107);
+    CheckOrder("g");
+    Bundled(0, 108, 107, 0, 0, 0, 'i', FALSE);
+    Release(TRUE, 3, 109);
+    CheckOrder("i");
+
+    /* The parts of an A-MSDU stay together, also when they had to wait */
+    Bundled(0, 109, 109, 0, 0, 1, 'j', FALSE);
+    Bundled(0, 109, 110, 0, 0, 0x82, 'k', FALSE);
+    CheckOrder("jk");
+    Bundled(0, 111, 110, 0, 0, 1, 'm', FALSE);
+    Bundled(0, 111, 110, 0, 0, 0x82, 'n', FALSE);
+    CheckOrder("");
+    Bundled(0, 110, 112, 0, 0, 0, 'l', FALSE);
+    CheckOrder("lmn");
+
+    /* All of it is sent again after a damaged start, and once more */
+    Bundled(0, 112, 112, 1, 0, 1, 'x', FALSE);
+    Bundled(0, 112, 112, 0, 0, 1, 'o', TRUE);
+    Bundled(0, 112, 113, 0, 0, 0x82, 'p', TRUE);
+    Bundled(0, 112, 113, 0, 0, 0x82, 'x', TRUE);
+    CheckOrder("op");
+
+    /* A whole window behind one lost frame */
+    for (i = 1; i < 64; i++)
+        Bundled(0, 113 + i, 113, 0, 0, 0, (CHAR)('0' + i), FALSE);
+    CheckOrder("");
+    Bundled(0, 113, 177, 0, 0, 0, '0', FALSE);
+    HOST_CHECK(Ordered == 64);
+    for (i = 0; i < Ordered; i++)
+        HOST_CHECK(Order[i] == (CHAR)('0' + i));
+    Ordered = 0;
+
+    /* What waits is not lost when the session ends or starts again. The end of our own sessions is not an end of this one. */
+    Bundled(0, 178, 177, 0, 0, 0, 'q', FALSE);
+    AskSession(FALSE, 2, 0, 0);
+    HOST_CHECK(Fw.Sessions == 0x21);
+    CheckOrder("");
+    AskSession(FALSE, 2, 0x0800, 0);
+    HOST_CHECK(Fw.Sessions == 0x20);
+    CheckOrder("q");
+    Bundled(0, 180, 177, 0, 0, 0, 's', FALSE);
+    CheckOrder("s");
+    Bundled(5, 3, 1, 0, 0, 0, '4', FALSE);
+    AskSession(FALSE, 0, PARAMETERS(5, 32), 500);
+    HOST_CHECK(Fw.Sessions == 0x20 && IwlGet16(Last(0x516) + 14) == 32);
+    CheckOrder("4");
+    /* What was sent before the session began */
+    Bundled(5, 499, 500, 0, 1, 0, '5', FALSE);
+    CheckOrder("5");
+    Bundled(5, 501, 500, 0, 0, 0, '6', FALSE);
+    CheckOrder("");
+
+    /* The connection ends while frames wait and while a request is on its way */
+    ReceiveRequest(FALSE, 0, PARAMETERS(1, 64), 100);
+    HOST_CHECK(Work != NULL);
+    HOST_CHECK(Oid(NdisRequestSetInformation, OID_DOT11_DISCONNECT_REQUEST, NULL, 0) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(!Fw.Station && !Fw.Sessions);
+    Frames = SentFrames;
+    AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
+    HOST_CHECK(SentFrames == Frames && !Fw.Sessions);
+    HOST_CHECK(Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    ReceiveRequest(FALSE, 0, PARAMETERS(1, 64), 100);
+    HOST_CHECK(Work != NULL);
+    i = Logged;
+    Halt();
+    HOST_CHECK(Logged == i);
+
+    /* The firmware crashes while frames wait */
+    NewCard();
+    OfferAll();
+    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
+    Bundled(0, 102, 100, 0, 0, 0, 'c', FALSE);
+    Csr[0x08 / 4] |= 0x02000000;
+    Interrupt();
+    HOST_CHECK(Device->Failed);
+    RunThread();
+    HOST_CHECK(Device->Wlan.MlmeState == IWL_MLME_IDLE);
+    Halt();
+}
+
 static VOID TestLoss(VOID)
 {
-    ULONG Commands, i;
+    ULONG Commands, Fast, i;
 
     /* The firmware crashes while connected: the system hears of it, nothing hangs, and a frame it still holds stays valid */
     NewCard();
@@ -1313,15 +1764,30 @@ static VOID TestLoss(VOID)
     Halt();
 
     /* The firmware hangs at any command */
-    NewCard();
-    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
-    HOST_CHECK(Oid(NdisRequestSetInformation, OID_DOT11_DISCONNECT_REQUEST, NULL, 0) == NDIS_STATUS_SUCCESS);
-    Commands = Fw.Commands;
-    Halt();
-    HOST_CHECK(Commands > 30);
-    for (i = 0; i < Commands; i++)
+    for (Fast = 0, i = 0, Commands = 0; Fast < 2; i++)
     {
+        if (i == Commands && Commands)
+        {
+            Fast++;
+            i = MAXULONG;
+            Commands = 0;
+            continue;
+        }
         NewCard();
+        if (Fast)
+            OfferAll();
+        if (!Commands)
+        {
+            HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+            if (Fast)
+                AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
+            HOST_CHECK(Oid(NdisRequestSetInformation, OID_DOT11_DISCONNECT_REQUEST, NULL, 0) == NDIS_STATUS_SUCCESS);
+            Commands = Fw.Commands;
+            HOST_CHECK(Commands > (Fast ? 34 : 30));
+            Halt();
+            i = MAXULONG;
+            continue;
+        }
         Card.Answers = i;
         if (!Start())
         {
@@ -1332,6 +1798,8 @@ static VOID TestLoss(VOID)
         if (Connect())
         {
             SetKey(FALSE, 0);
+            if (Fast)
+                AskSession(FALSE, 0, PARAMETERS(0, 64), 100);
             Oid(NdisRequestSetInformation, OID_DOT11_DISCONNECT_REQUEST, NULL, 0);
         }
         HOST_CHECK(Device->Wlan.MlmeState == IWL_MLME_IDLE && Device->Failed);
@@ -1427,7 +1895,7 @@ static VOID TestFailures(VOID)
     Expect("FAILED while waiting for the firmware's message");
 
     NewCard();
-    Card.WrongId = 65;
+    Card.WrongId = IWLBE_RX_BUFFERS + 1;
     Run();
     Expect("FAILED while waiting for the firmware's message");
 
@@ -1502,6 +1970,8 @@ int main(void)
     TestConnection(6, FALSE, FALSE);
     TestConnection(36, TRUE, FALSE);
     TestConnection(6, FALSE, TRUE);
+    TestSpeeds();
+    TestBundles();
     TestLoss();
     TestFailures();
     TestDamagedFile();
