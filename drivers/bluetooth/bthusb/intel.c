@@ -407,7 +407,7 @@ Done:
 static NTSTATUS
 BthUsbIntelPatchStep(PBTHUSB_DEVICE Dev, const UCHAR *Patch, ULONG Length, PULONG Offset, PBOOLEAN Loads)
 {
-    const UCHAR *Command = Patch + *Offset + 1, *Answer = NULL;
+    const UCHAR *Command = Patch + *Offset + 1, *Answer = NULL, *Event;
     ULONG Left = Length - *Offset, Size, AnswerSize = 0;
     ULONGLONG Deadline;
     PBTHUSB_PACKET Packet;
@@ -438,11 +438,12 @@ BthUsbIntelPatchStep(PBTHUSB_DEVICE Dev, const UCHAR *Patch, ULONG Length, PULON
     {
         Status = BthUsbIntelNextEvent(Dev, Deadline, &Packet);
         if (!NT_SUCCESS(Status)) return Status;
+        Event = Packet->Data;
         /* The chip also completes no command at all, to say that it takes more of them */
-        Found = Packet->Length >= 2 && Packet->Data[0] == Answer[0] &&
+        Found = Packet->Length >= 2 && Event[0] == Answer[0] &&
                 (Answer[0] != HCI_EVENT_COMMAND_COMPLETE ||
-                 (Packet->Length >= 5 && Packet->Data[3] == Command[0] && Packet->Data[4] == Command[1]));
-        if (Found && (Packet->Length != AnswerSize || !RtlEqualMemory(Packet->Data, Answer, AnswerSize)))
+                 (Packet->Length >= 5 && Event[3] == Command[0] && Event[4] == Command[1]));
+        if (Found && (Packet->Length != AnswerSize || !RtlEqualMemory(Event, Answer, AnswerSize)))
             Status = STATUS_DEVICE_DATA_ERROR;
         ExFreePoolWithTag(Packet, BTHUSB_TAG);
     } while (!Found);
