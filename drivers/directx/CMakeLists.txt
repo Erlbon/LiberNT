@@ -27,6 +27,7 @@ add_subdirectory(qemuvga)
 add_subdirectory(rdpvdd)
 if(ARCH STREQUAL "amd64")
     add_subdirectory(hypervvid)
+    add_subdirectory(amddcn)  # Not in the images: experimental, install amddcn.inf by hand
 endif()
 if(ARCH STREQUAL "amd64" OR ARCH STREQUAL "i386")
     add_subdirectory(hdgfx)
