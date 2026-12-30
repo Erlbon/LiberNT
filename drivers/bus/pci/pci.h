@@ -9,12 +9,18 @@
 #include <libernt/hal/acpi_pci.h>
 #include <acpiioct.h>
 #include <libernt/drivers/acpi/acpipci.h>
+#include <libernt/loader_framebuffer.h>
 #include "pcidef.h"
 
 #define TAG_PCI '0ICP'
 #define TAG_PCI_ACPI 'aICP'
 
 EXTERN_C const GUID GUID_REACTOS_PCI_ROOT_BUS_INTERFACE;
+
+BOOLEAN
+NTAPI
+InbvGetGopFrameBufferInfo(
+    _Out_ PLOADER_PARAMETER_FRAMEBUFFER FrameBufferInfo);
 
 typedef struct _PCI_DEVICE
 {
