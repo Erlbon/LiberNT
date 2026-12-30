@@ -122,6 +122,18 @@ Used Version: iwlwifi-7265D-29.ucode, iwlwifi-9260-th-b0-jf-b0-46.ucode (linux-f
 License: Intel binary redistribution license (drivers/network/dd/iwl7000/fw/LICENCE.iwlwifi_firmware.txt)
 URL: https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git
 
+Title: Linux iwlwifi (parts of the Intel Wi-Fi 7 driver)
+Path: drivers/network/dd/iwlbe
+License: BSD-3-Clause (drivers/network/dd/iwlbe/COPYING.iwlwifi)
+URL: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/intel/iwlwifi
+Modifications: ported to NDIS; only files Linux offers under GPL-2.0 OR BSD-3-Clause
+
+Title: Intel Wi-Fi 7 BE201 firmware
+Path: drivers/network/dd/iwlbe/fw
+Used Version: iwlwifi-bz-b0-fm-c0-c107.ucode (linux-firmware)
+License: Intel binary redistribution license (drivers/network/dd/iwlbe/fw/LICENCE.iwlwifi_firmware.txt)
+URL: https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git
+
 Title: Ralink RT2870 firmware
 Path: drivers/network/dd/rt2800usb/fw
 Used Version: rt2870.bin (linux-firmware 20260319)
