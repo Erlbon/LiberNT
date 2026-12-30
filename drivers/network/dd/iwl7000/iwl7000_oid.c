@@ -278,9 +278,19 @@ static
 NDIS_STATUS
 IwlDecodeCcmpKey(const UCHAR *Encoded, ULONG KeyLength, ULONG Available, IWL_KEY_REQUEST *Req)
 {
+    ULONGLONG Little = 0, Big = 0;
+    ULONG i;
+
     if (KeyLength != FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ucCCMPKey) + sizeof(Req->Key) || KeyLength > Available ||
         IwlGet32(Encoded + FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ulCCMPKeyLength)) != sizeof(Req->Key))
         return NDIS_STATUS_INVALID_LENGTH;
+    /* The byte order of ucIV48Counter is not documented: the smaller reading is never above the real number */
+    for (i = 0; i < sizeof(((DOT11_KEY_ALGO_CCMP *)NULL)->ucIV48Counter); i++)
+    {
+        Little |= (ULONGLONG)Encoded[i] << (8 * i);
+        Big = Big << 8 | Encoded[i];
+    }
+    Req->Rsc = min(Little, Big);
     RtlCopyMemory(Req->Key, Encoded + FIELD_OFFSET(DOT11_KEY_ALGO_CCMP, ucCCMPKey), sizeof(Req->Key));
     Req->Send = TRUE;
     return NDIS_STATUS_SUCCESS;
@@ -291,8 +301,8 @@ IwlDecodeCcmpKey(const UCHAR *Encoded, ULONG KeyLength, ULONG Available, IWL_KEY
  * the pairwise key; only the AP, Bssid, is a peer) and OID_DOT11_CIPHER_DEFAULT_KEY (the group key,
  * index 0 to 3). Only CCMP keys are sent to the firmware (decision 3); Send stays FALSE for a delete
  * (Linux sends nothing either) and for the key with algorithm NONE that nwifi sets to hand the
- * firmware its credential (OID_DOT11_CIPHER_DEFAULT_KEY index 0, ignored). Direction, the static
- * flag and the receive counter in the key are not used: the counters start at zero.
+ * firmware its credential (OID_DOT11_CIPHER_DEFAULT_KEY index 0, ignored). Direction and the static
+ * flag are not used.
  */
 NDIS_STATUS
 IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req)

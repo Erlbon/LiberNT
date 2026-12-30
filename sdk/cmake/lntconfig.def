@@ -322,6 +322,15 @@ config ENABLE_IWL7000
       Build the iwl7000 Native 802.11 miniport for the Intel Wireless 7265
       and 3168 PCIe Wi-Fi chips.
 
+config ENABLE_IWLBE
+    prompt "Intel Wi-Fi 7 BE201 driver (start-up test only)"
+    type bool
+    default n
+    help
+      Build the iwlbe miniport for the Intel Wi-Fi 7 BE201. It starts the
+      card's firmware once, records the answer and stops the card. It cannot
+      scan or connect.
+
 config RDPSERVER_CONFIG_DIR
     prompt "RDP console server private configuration directory"
     type string
