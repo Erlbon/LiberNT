@@ -972,6 +972,7 @@ static VOID TestRates(VOID)
 
 static NDIS_MINIPORT_DRIVER_CHARACTERISTICS Miniport;
 static ULONG SendCompletions;
+static NDIS_HANDLE SendCompleteAdapter;
 
 NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath, NDIS_HANDLE Context,
                                               PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle)
@@ -986,6 +987,7 @@ NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT DriverObject, PUNIC
 VOID NTAPI NdisMSendNetBufferListsComplete(NDIS_HANDLE Adapter, PNET_BUFFER_LIST NetBufferLists, ULONG Flags)
 {
     SendCompletions++;
+    SendCompleteAdapter = Adapter;
 }
 
 static VOID TestRegistration(VOID)
@@ -1002,11 +1004,13 @@ static VOID TestSurpriseRemoval(VOID)
     NDIS_HARDWARE_STATUS HardwareStatus;
     NDIS_OID_REQUEST Request = { .RequestType = NdisRequestQueryInformation };
     NET_BUFFER_LIST Lists[2];
+    UCHAR Adapter;
 
     if (!Miniport.DevicePnPEventNotifyHandler || !Miniport.CancelSendHandler)
         return;
 
     NewCard(HW_REV_7265D);
+    Dev.AdapterHandle = &Adapter;
     Request.DATA.QUERY_INFORMATION.Oid = OID_GEN_HARDWARE_STATUS;
     Request.DATA.QUERY_INFORMATION.InformationBuffer = &HardwareStatus;
     Request.DATA.QUERY_INFORMATION.InformationBufferLength = sizeof(HardwareStatus);
@@ -1017,6 +1021,8 @@ static VOID TestSurpriseRemoval(VOID)
     HOST_CHECK(Miniport.OidRequestHandler(&Dev, &Request) == NDIS_STATUS_SUCCESS);
     Miniport.SendNetBufferListsHandler(&Dev, Lists, 0, 0);
     HOST_CHECK(SendCompletions == 1 && NET_BUFFER_LIST_STATUS(&Lists[0]) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK_MSG(SendCompleteAdapter == &Adapter, "completed for %p, the adapter is %p",
+                   SendCompleteAdapter, (PVOID)&Adapter);
     Miniport.CancelSendHandler(&Dev, NULL);
     HOST_CHECK(SendCompletions == 1);
 
