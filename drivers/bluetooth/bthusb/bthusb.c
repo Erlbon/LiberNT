@@ -193,6 +193,12 @@ BthUsbThread(
             return;
         }
     }
+    else if (BthUsbIntelHasRom(Dev->VendorId, Dev->ProductId))
+    {
+        Status = BthUsbIntelPatchRom(Dev);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("BTHUSB: %04x:%04x runs without its patch: 0x%08lx\n", Dev->VendorId, Dev->ProductId, Status);
+    }
     Status = BthUsbHciCommand(Dev, HCI_COMMAND_RESET, NULL, 0, NULL, 0, NULL);
     if (!NT_SUCCESS(Status))
         DPRINT1("BTHUSB: %04x:%04x HCI reset failed 0x%08lx\n", Dev->VendorId, Dev->ProductId, Status);

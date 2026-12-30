@@ -9,5 +9,7 @@
 
 BOOLEAN BthUsbIntelHasBootloader(USHORT VendorId, USHORT ProductId);
 NTSTATUS BthUsbIntelInitialize(PBTHUSB_DEVICE Dev);
+BOOLEAN BthUsbIntelHasRom(USHORT VendorId, USHORT ProductId);
+NTSTATUS BthUsbIntelPatchRom(PBTHUSB_DEVICE Dev);
 BOOLEAN BthUsbIntelEvent(PBTHUSB_DEVICE Dev, const UCHAR *Event, ULONG Length);
 RTKBT_HCI_COMMAND BthUsbHciCommand;

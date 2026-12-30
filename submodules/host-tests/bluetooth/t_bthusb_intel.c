@@ -1,7 +1,7 @@
 /*
  * PROJECT:     LiberNT host-native tests
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     BTHUSB starts the Bluetooth part of the Intel AX211 and BE201 from their bootloader
+ * PURPOSE:     BTHUSB starts the Intel AX211 and BE201 from their bootloader and patches the ROM of the 7265
  * COPYRIGHT:   Copyright 2026 LiberNT
  */
 
@@ -15,6 +15,7 @@
 #define BE201_CHIP          0x001D3700
 #define BOOT_ADDRESS        0x00100800
 #define HEADERS             964
+#define ROM_7265            0           /* no chip id: it answers in the older format */
 
 static BTHUSB_DEVICE Dev;
 static jmp_buf ThreadEnd;
@@ -30,12 +31,30 @@ static UCHAR Setting[2], Ddc[64];
 static ULONG DdcLength;
 static LIST_ENTRY Events = { &Events, &Events };
 
+/* The simulated 7265 */
+static UCHAR PatchNumber, LeaveMode;
+static ULONG Enters, Leaves, PatchCommands, Settled, WrongAnswer;
+static BOOLEAN Manufacturer;
+
 /* The files and the UEFI variable */
 static UCHAR Firmware[4096];
 static ULONG FirmwareLength;
 static const UCHAR DdcFile[] = { 3, 0x28, 0x01, 0x18, 4, 0x11, 0x02, 0xAA, 0xBB };
 static PCWSTR ExpectedName;
-static BOOLEAN FileMissing;
+static BOOLEAN FileMissing, ExactPatchMissing;
+static const UCHAR ExactPatch[] =
+{
+    1, 0x8E, 0xFC, 3, 0xAA, 0xBB, 0xCC,     2, 0x0E, 4, 1, 0x8E, 0xFC, 0,
+    1, 0x2F, 0xFC, 1, 0x05,                 2, 0x0F, 4, 0, 1, 0x2F, 0xFC, 2, 0xFF, 2, 0x19, 0,
+    1, 0x8E, 0xFC, 1, 0xDD,                 2, 0x0E, 4, 1, 0x8E, 0xFC, 0,
+};
+static const UCHAR DefaultPatch[] = { 1, 0x2F, 0xFC, 1, 0x05, 2, 0x0F, 4, 0, 1, 0x2F, 0xFC, 2, 0xFF, 2, 0x19, 0 };
+static const struct { PCWSTR Name; const UCHAR *Data; ULONG Length; } Patches7265[] =
+{
+    { L"\\SystemRoot\\System32\\drivers\\intel\\ibt-hw-37.8.10-fw-22.50.19.14.f.bseq", ExactPatch, sizeof(ExactPatch) },
+    { L"\\SystemRoot\\System32\\drivers\\intel\\ibt-hw-37.8.bseq", DefaultPatch, sizeof(DefaultPatch) },
+};
+static ULONG PatchCut;
 static ULONG Opened;
 static UCHAR Variable[8];
 static ULONG VariableLength;
@@ -59,8 +78,15 @@ static VOID Complete(USHORT Opcode, UCHAR Status, const UCHAR *Data, ULONG Lengt
 
 static VOID SendVersion(VOID)
 {
+    const UCHAR Rom[] = { 0x37, 8, 0x10, 0x22, 0x50, 0x19, 0x14, 0x0F, PatchNumber };
     UCHAR Tlv[] = { 0x10, 4, 0, 0, 0, 0, 0x11, 4, 0, 0, 0, 0, 0x12, 4, 0, 0, 0, 0, 0x1C, 1, Image, 0x2E, 1, 0, 0x2F, 1, 1 };
 
+    if (Chip == ROM_7265)
+    {
+        HOST_CHECK(Resets);
+        Complete(0xFC05, 0, Rom, sizeof(Rom));
+        return;
+    }
     RtlCopyMemory(Tlv + 2, &CnviTop, 4);
     RtlCopyMemory(Tlv + 8, &CnvrTop, 4);
     RtlCopyMemory(Tlv + 14, &Chip, 4);
@@ -117,8 +143,47 @@ NTSTATUS BthUsbWrite(PBTHUSB_DEVICE Device, BTHX_HCI_PACKET_TYPE Type, const UCH
             DdcLength += Data[2];
             Complete(Opcode, Status, NULL, 0);
             break;
+        case 0xFC11:
+            HOST_CHECK(Chip == ROM_7265);
+            HOST_CHECK(Data[2] == 2);
+            HOST_CHECK(Manufacturer == !Data[3]);
+            Manufacturer = Data[3];
+            if (Manufacturer)
+            {
+                HOST_CHECK(!Data[4]);
+                Enters++;
+            }
+            else
+            {
+                Leaves++;
+                LeaveMode = Data[4];
+                if (LeaveMode == 2)
+                    PatchNumber = 0x31;
+            }
+            Complete(Opcode, Status, NULL, 0);
+            break;
+        case 0xFC8E:
+            HOST_CHECK(Manufacturer);
+            HOST_CHECK(PatchCommands < 2);
+            HOST_CHECK(RtlEqualMemory(Data, PatchCommands ? ExactPatch + 32 : ExactPatch + 1, Length));
+            PatchCommands++;
+            Complete(0, 0, NULL, 0);
+            Complete(Opcode, PatchCommands == WrongAnswer, NULL, 0);
+            break;
+        case 0xFC2F:
+        {
+            static const UCHAR Pending[] = { 0x0F, 4, 0, 1, 0x2F, 0xFC }, Done[] = { 0xFF, 2, 0x19, 0 };
+
+            HOST_CHECK(Manufacturer);
+            HOST_CHECK(Data[3] == 5);
+            Settled++;
+            Reply(Pending, sizeof(Pending));
+            Reply(Done, sizeof(Done));
+            break;
+        }
         case HCI_COMMAND_RESET:
             HOST_CHECK(Image == 3);
+            HOST_CHECK(!Manufacturer);
             Resets++;
             Complete(Opcode, Status, NULL, 0);
             break;
@@ -158,6 +223,21 @@ NTSTATUS NTAPI ZwCreateFile(PHANDLE File, ACCESS_MASK Access, POBJECT_ATTRIBUTES
     ULONG Which;
 
     (void)Access; (void)IoStatus; (void)Size; (void)FileAttributes; (void)Share; (void)Disposition; (void)Options; (void)Ea; (void)EaLength;
+    if (Chip == ROM_7265)
+    {
+        for (Which = 0; Which < RTL_NUMBER_OF(Patches7265); Which++)
+        {
+            RtlInitUnicodeString(&Name, Patches7265[Which].Name);
+            if (RtlEqualUnicodeString(&Name, Attributes->ObjectName, TRUE))
+                break;
+        }
+        HOST_CHECK_MSG(Which < RTL_NUMBER_OF(Patches7265), "the wrong patch file is opened");
+        if (FileMissing || (!Which && ExactPatchMissing))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        Opened++;
+        *File = (HANDLE)(ULONG_PTR)(3 + Which);
+        return STATUS_SUCCESS;
+    }
     for (Which = 1; Which <= 2; Which++)
     {
         RtlStringCbPrintfW(Wanted, sizeof(Wanted), L"\\SystemRoot\\System32\\drivers\\intel\\%s.%s", ExpectedName, Which == 1 ? L"sfi" : L"ddc");
@@ -177,7 +257,8 @@ NTSTATUS NTAPI ZwQueryInformationFile(HANDLE File, PIO_STATUS_BLOCK IoStatus, PV
 {
     (void)IoStatus;
     HOST_CHECK(Class == FileStandardInformation && Length == sizeof(FILE_STANDARD_INFORMATION));
-    ((PFILE_STANDARD_INFORMATION)Information)->EndOfFile.QuadPart = (ULONG_PTR)File == 1 ? FirmwareLength : sizeof(DdcFile);
+    ((PFILE_STANDARD_INFORMATION)Information)->EndOfFile.QuadPart = (ULONG_PTR)File == 1 ? FirmwareLength :
+        (ULONG_PTR)File == 2 ? sizeof(DdcFile) : Patches7265[(ULONG_PTR)File - 3].Length - PatchCut;
     return STATUS_SUCCESS;
 }
 
@@ -185,7 +266,8 @@ NTSTATUS NTAPI ZwReadFile(HANDLE File, HANDLE Event, PIO_APC_ROUTINE Apc, PVOID 
                           PVOID Buffer, ULONG Length, PLARGE_INTEGER Offset, PULONG Key)
 {
     (void)Event; (void)Apc; (void)Context; (void)Offset; (void)Key;
-    RtlCopyMemory(Buffer, (ULONG_PTR)File == 1 ? Firmware : DdcFile, Length);
+    RtlCopyMemory(Buffer, (ULONG_PTR)File == 1 ? Firmware :
+                  (ULONG_PTR)File == 2 ? DdcFile : Patches7265[(ULONG_PTR)File - 3].Data, Length);
     IoStatus->Information = Length;
     return STATUS_SUCCESS;
 }
@@ -283,6 +365,9 @@ static VOID Start(USHORT ProductId, ULONG ChipId, UCHAR FirstImage)
         ExFreePoolWithTag(CONTAINING_RECORD(RemoveHeadList(&Events), BTHUSB_PACKET, Link), BTHUSB_TAG);
     RtlZeroMemory(&Dev, sizeof(Dev));
     RtlZeroMemory(ReceivedLength, sizeof(ReceivedLength));
+    Enters = Leaves = PatchCommands = Settled = 0;
+    LeaveMode = 0xFF;
+    Manufacturer = FALSE;
     Boots = Resets = Settings = Patches = DdcLength = Opened = 0;
     KeInitializeSpinLock(&Dev.Lock);
     KeInitializeEvent(&Dev.EventArrived, SynchronizationEvent, FALSE);
@@ -301,7 +386,7 @@ static VOID CheckStarted(VOID)
     HOST_CHECK_MSG(ThreadStatus == STATUS_SUCCESS, "the start failed with 0x%08x", (unsigned)ThreadStatus);
     HOST_CHECK(Dev.Ready);
     HOST_CHECK(!Dev.IntelBootloader);
-    HOST_CHECK(Resets == 1 && Patches == 1);
+    HOST_CHECK(Resets == (Chip == ROM_7265 ? 2 : 1) && Patches == 1);
 }
 
 static VOID CheckDownloaded(VOID)
@@ -321,6 +406,18 @@ static VOID CheckRefused(VOID)
     HOST_CHECK(!NT_SUCCESS(ThreadStatus));
     HOST_CHECK(!Dev.Ready);
     HOST_CHECK(!Resets);
+}
+
+/* Whatever becomes of its patch, the 7265 works */
+static VOID Start7265(UCHAR FirstPatch, ULONG WantedFiles, UCHAR WantedLeave)
+{
+    PatchNumber = FirstPatch;
+    Start(0x0A2A, ROM_7265, 3);
+    CheckStarted();
+    HOST_CHECK_MSG(Opened == WantedFiles, "%u files were read", Opened);
+    HOST_CHECK(Enters == WantedFiles && Leaves == WantedFiles);
+    HOST_CHECK_MSG(LeaveMode == WantedLeave, "the patch mode ended with %u", LeaveMode);
+    HOST_CHECK(!Boots && !ReceivedLength[0] && !Settings && !DdcLength);
 }
 
 int main(void)
@@ -384,6 +481,31 @@ int main(void)
     Start(0x0037, 0x001E3700, 1);
     CheckRefused();
     HOST_CHECK(!Opened && !ReceivedLength[0]);
+
+    Start7265(0, 1, 2);
+    HOST_CHECK(PatchCommands == 2 && Settled == 1);
+    Start7265(0x31, 0, 0xFF);
+
+    ExactPatchMissing = TRUE;
+    Start7265(0, 1, 0);
+    HOST_CHECK(!PatchCommands && Settled == 1);
+    ExactPatchMissing = FALSE;
+
+    FileMissing = TRUE;
+    Start7265(0, 0, 0xFF);
+    FileMissing = FALSE;
+
+    for (WrongAnswer = 1; WrongAnswer <= 2; WrongAnswer++)
+    {
+        Start7265(0, 1, 1);
+        HOST_CHECK(PatchCommands == WrongAnswer);
+    }
+    WrongAnswer = 0;
+
+    /* A file that ends inside its last command or answer, or before that answer */
+    for (PatchCut = 1; PatchCut < 12; PatchCut++)
+        Start7265(0, 1, 1);
+    PatchCut = 0;
 
     HOST_CHECK(HostPoolAllocations == HostPoolFrees);
     return HOST_CHECK_DONE();
