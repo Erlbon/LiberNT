@@ -38,6 +38,17 @@ typedef struct _DCN_DEVICE
     ULONG HotPlugPin;
     ULONG DdcLine;
 
+    BOOLEAN DisplayPort;
+    BOOLEAN Converter; /* an adapter turns DisplayPort into another signal */
+    BOOLEAN ThirdPattern;
+    BOOLEAN Spread;
+    ULONG TrainingInterval; /* units of 4 ms */
+    ULONG MaxLinkRate; /* units of 270 Mbit/s a lane */
+    ULONG MaxLanes;
+    ULONG MaxLinkPixelClock; /* kHz */
+    ULONG LinkRate;
+    ULONG Lanes;
+
     ULONG ReferenceClock; /* kHz, like the clocks below */
     ULONG DisplayClock;
     ULONG PipeClock;
@@ -48,7 +59,7 @@ typedef struct _DCN_DEVICE
     DCN_MODE Current;
 } DCN_DEVICE, *PDCN_DEVICE;
 
-/* The caller fills in Atom with AtomInitialize and its callbacks, and QueryTime. Reads only. */
+/* The caller fills in Atom with AtomInitialize and its callbacks, and QueryTime. Leaves the picture alone. */
 NTSTATUS
 DcnOpen(
     _Inout_ PDCN_DEVICE Dcn);
@@ -93,3 +104,8 @@ VOID
 DcnSetBlank(
     _In_ PDCN_DEVICE Dcn,
     _In_ BOOLEAN Blank);
+
+/* A DisplayPort monitor that was switched off or unplugged needs a new link; TRUE when one was started */
+BOOLEAN
+DcnRestoreLink(
+    _Inout_ PDCN_DEVICE Dcn);

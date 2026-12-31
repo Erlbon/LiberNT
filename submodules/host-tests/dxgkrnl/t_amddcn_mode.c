@@ -24,6 +24,13 @@
 #define SCRATCH_CLOCK 0x18
 #define SCRATCH_ENCODER 0x20
 
+/* The made-up DisplayPort output: transmitter B, its front end, AUX line 2 and hot plug pin 2 */
+#define DP_PORT(Index) DCN_REGISTER((Index) + 0x100)
+#define DP_AUX(Index) DCN_REGISTER((Index) + 0x1C)
+#define DP_REFERENCE_CLOCK DCN_REGISTER(0x2A1E)
+#define DP_HOT_PLUG DCN_REGISTER(0x1F1C)
+#define SINK_SIZE 0x700
+
 static UCHAR Image[IMAGE_SIZE];
 static UCHAR Edid[2 * EDID_BLOCK_SIZE];
 static ULONG Registers[0x17000];
@@ -31,6 +38,16 @@ static DCN_DEVICE Dcn;
 static ULONGLONG Now, RunningSince;
 static ULONG PixelClock, Writes, UnderflowClock, Starts, Stops, Disorder;
 static BOOLEAN MonitorPresent;
+
+static struct
+{
+    BOOLEAN Card, DropsOnce, Recovered, Equalized, Owned, Done, Reading, TransferOpen;
+    UCHAR Registers[SINK_SIZE];
+    ULONG CableRate, CableLanes, Swing, Emphasis, Drive;
+    UCHAR Out[20], In[17];
+    ULONG Index, InCount, Requests, Offset;
+    ULONGLONG DriveSet, StreamEnded;
+} Sink;
 
 static struct
 {
@@ -104,6 +121,139 @@ static VOID SlaveSignal(BOOLEAN Clock, BOOLEAN Master)
     Slave.Data = Master && !Slave.Pull;
 }
 
+/* What the monitor sees of the link when it is asked */
+static VOID SinkFollow(VOID)
+{
+    ULONG Pattern = Sink.Registers[0x102] & 0x1F;
+    ULONG Lanes = Sink.Registers[0x101] & 0x1F;
+    ULONG Wait = Sink.Registers[0x00E] ? Sink.Registers[0x00E] * 4000 : Pattern == 1 ? 100 : 400;
+    BOOLEAN Complete = (Registers[DP_PORT(0x2108)] & 0x10) != 0;
+    ULONG Lane;
+
+    if (!(Registers[DIG_BE_EN_CNTL(1)] & 1) || !(Registers[DP_REFERENCE_CLOCK] & 0x80000) ||
+        Sink.Registers[0x600] != 1 || Registers[SCRATCH_TRANSMITTER + 1] != Sink.Registers[0x100] * 2700UL ||
+        Registers[SCRATCH_TRANSMITTER] >> 24 != Lanes || (Registers[DP_PORT(0x210B)] & 3) + 1 != Lanes ||
+        Sink.Registers[0x100] > Sink.CableRate || Lanes > Sink.CableLanes)
+    {
+        Sink.Recovered = Sink.Equalized = FALSE;
+    }
+    else if (Pattern == 0)
+    {
+        if (!Complete || Sink.DropsOnce)
+            Sink.Recovered = Sink.Equalized = Sink.DropsOnce = FALSE;
+    }
+    else
+    {
+        for (Lane = 0; Lane < Lanes; Lane++)
+            Disorder += (Sink.Registers[0x103 + Lane] & 0x1B) != Sink.Drive;
+        Disorder += Now - Sink.DriveSet < Wait;
+        Disorder += Complete || Registers[DP_PORT(0x2118)] != Pattern - 1 || !(Sink.Registers[0x102] & 0x20);
+        if (Pattern == 1)
+            Sink.Recovered = (Sink.Drive & 3) >= Sink.Swing;
+        Sink.Equalized = Pattern != 1 && Sink.Recovered && Sink.Drive >> 3 >= Sink.Emphasis;
+    }
+
+    RtlZeroMemory(&Sink.Registers[0x202], 6);
+    for (Lane = 0; Lane < Lanes; Lane++)
+    {
+        Sink.Registers[0x202 + Lane / 2] |= (Sink.Recovered | (Sink.Equalized ? 6 : 0)) << (Lane % 2 * 4);
+        Sink.Registers[0x206 + Lane / 2] |= (Sink.Swing | Sink.Emphasis << 2) << (Lane % 2 * 4);
+    }
+    Sink.Registers[0x204] = Sink.Equalized;
+}
+
+static VOID SinkRequest(ULONG Size)
+{
+    ULONG Command = Sink.Out[0] >> 4;
+    ULONG Address = (Sink.Out[0] & 0xF) << 16 | Sink.Out[1] << 8 | Sink.Out[2];
+    ULONG Length = Size > 3 ? Sink.Out[3] + 1 : 0;
+    ULONG Index;
+
+    Sink.Done = TRUE;
+    Sink.InCount = 0;
+    if (!MonitorPresent)
+        return;
+
+    /* Every third request is put off */
+    Sink.InCount = 1;
+    Sink.In[0] = (Command & 8) ? 0x20 : 0x80;
+    if (++Sink.Requests % 3 == 0)
+        return;
+
+    HOST_CHECK(Length <= 16 && Size == (Length ? 4 : 3) + ((Command & 1) ? 0 : Length));
+    Sink.In[0] = 0;
+    if (Command & 8)
+    {
+        HOST_CHECK(Length != 0 && Address + Length <= SINK_SIZE);
+        if (Command & 1)
+        {
+            if (Address <= 0x207 && Address + Length > 0x202)
+                SinkFollow();
+            RtlCopyMemory(&Sink.In[1], &Sink.Registers[Address], Length);
+            Sink.InCount += Length;
+            return;
+        }
+        RtlCopyMemory(&Sink.Registers[Address], &Sink.Out[4], Length);
+        if (Address <= 0x106 && Address + Length > 0x102)
+            Sink.DriveSet = Now;
+        Disorder += Sink.Registers[0x100] > Sink.Registers[0x001];
+        return;
+    }
+
+    if (Address != 0x50)
+    {
+        Sink.In[0] = 0x40;
+        return;
+    }
+    Sink.TransferOpen = (Command & 4) != 0;
+    if (!(Command & 1))
+    {
+        HOST_CHECK(Length == 1);
+        Sink.Offset = Sink.Out[4];
+        return;
+    }
+    /* A slow monitor hands over fewer bytes than were asked for now and then */
+    if (Sink.Requests % 5 == 0)
+        Length = (Length + 1) / 2;
+    for (Index = 0; Index < Length; Index++)
+        Sink.In[++Sink.InCount - 1] = Edid[Sink.Offset++ % sizeof(Edid)];
+}
+
+static VOID SinkWrite(ULONG Register, ULONG Old, ULONG Value)
+{
+    if (Register == DP_AUX(0x1F52))
+    {
+        if (Value & 0x10000)
+            Sink.Owned = TRUE;
+        if (Value & 0x20000)
+            Sink.Owned = FALSE;
+    }
+    else if (Register == DP_AUX(0x1F53) && (Value & 2))
+    {
+        Sink.Done = FALSE;
+    }
+    else if (Register == DP_AUX(0x1F56))
+    {
+        Disorder += !Sink.Owned;
+        Sink.Reading = Value & 1;
+        if (Value & 0x80000000)
+            Sink.Index = Value >> 16 & 0x1F;
+        if (!Sink.Reading && Sink.Index < sizeof(Sink.Out))
+            Sink.Out[Sink.Index++] = (UCHAR)(Value >> 8);
+    }
+    else if (Register == DP_AUX(0x1F51) && (Value & 1))
+    {
+        Disorder += !Sink.Owned || Sink.Done || Sink.Index != (Value >> 16 & 0x1F);
+        Registers[Register] = Value & ~1UL;
+        SinkRequest(Value >> 16 & 0x1F);
+    }
+    else if (Register == DP_PORT(0x210C) && (Value & ~Old & 1))
+    {
+        SinkFollow();
+        Disorder += !Sink.Equalized || !Running() || (Registers[DP_PORT(0x210D)] & 1);
+    }
+}
+
 static ULONG ReadFake(PATOM_CONTEXT Context, ULONG Register)
 {
     ULONG Total = ((Registers[OTG(0x1B2A, 0)] & 0x7FFF) + 1) * ((Registers[OTG(0x1B2F, 0)] & 0x7FFF) + 1);
@@ -127,6 +277,21 @@ static ULONG ReadFake(PATOM_CONTEXT Context, ULONG Register)
         return Registers[Register] | (Registers[Register] & 1 ? OTG_CLOCK_ON : 0) | (Running() ? OTG_BUSY : 0);
     if (Register == OPTC_INPUT_GLOBAL_CONTROL(0) && PixelClock == UnderflowClock)
         return Registers[Register] | OPTC_UNDERFLOW_OCCURRED;
+    if (Sink.Card)
+    {
+        if (Register == DP_HOT_PLUG)
+            return MonitorPresent ? 2 : 0;
+        if (Register == DP_AUX(0x1F50))
+            return Registers[Register] | (Registers[Register] & 0x10 ? 0x20 : 0);
+        if (Register == DP_AUX(0x1F52))
+            return Sink.Owned ? 4 : 0;
+        if (Register == DP_AUX(0x1F54))
+            return Sink.Done ? 1 | (Sink.InCount ? Sink.InCount << 24 : 0x80) : 0;
+        if (Register == DP_AUX(0x1F56) && Sink.Reading)
+            return Sink.Index < Sink.InCount ? (ULONG)Sink.In[Sink.Index++] << 8 : 0;
+        if (Register == DP_PORT(0x210C))
+            return Registers[Register] | (Registers[Register] & 1) << 16;
+    }
     if (Register == DDC_Y(2))
         return (Slave.Clock ? DDC_CLOCK : 0) | (Slave.Data ? DDC_DATA : 0);
     return Registers[Register];
@@ -135,6 +300,7 @@ static ULONG ReadFake(PATOM_CONTEXT Context, ULONG Register)
 static VOID WriteFake(PATOM_CONTEXT Context, ULONG Register, ULONG Value)
 {
     BOOLEAN WasRunning = Running();
+    ULONG Old = Register < RTL_NUMBER_OF(Registers) ? Registers[Register] : 0;
 
     HOST_CHECK(Context == &Dcn.Atom);
     HOST_CHECK(Register < RTL_NUMBER_OF(Registers));
@@ -144,6 +310,8 @@ static VOID WriteFake(PATOM_CONTEXT Context, ULONG Register, ULONG Value)
     Writes++;
     if (Register == OPTC_INPUT_GLOBAL_CONTROL(0))
         Value &= ~OPTC_UNDERFLOW_OCCURRED;
+    if (Sink.Card && Register == DP_PORT(0x210C))
+        Value &= ~0x10000UL;
     Registers[Register] = Value;
     if (!WasRunning && Running())
         RunningSince = Now;
@@ -153,10 +321,34 @@ static VOID WriteFake(PATOM_CONTEXT Context, ULONG Register, ULONG Value)
         Disorder++;
     if (Register == SCRATCH_CLOCK)
     {
-        Disorder += Running() || (Registers[DIG_BE_EN_CNTL(2)] & DIG_ENABLE);
+        Disorder += Running() || (Registers[DIG_BE_EN_CNTL(Sink.Card ? 1 : 2)] & DIG_ENABLE);
         PixelClock = Value / 10;
     }
-    if (Register == SCRATCH_TRANSMITTER)
+    if (Sink.Card)
+    {
+        SinkWrite(Register, Old, Value);
+
+        /* The picture stream has to end before the timing and before the link under it */
+        Disorder += (Registers[DP_PORT(0x210C)] & 1) &&
+                    ((WasRunning && !Running()) || (Register == SCRATCH_TRANSMITTER && (Value >> 8 & 0xFF) == 0));
+        if (Register == DP_PORT(0x210C) && (Old & ~Value & 1))
+            Sink.StreamEnded = Now;
+        Disorder += Register == SCRATCH_TRANSMITTER && (Value >> 8 & 0xFF) == 0 && Now - Sink.StreamEnded < 60000;
+    }
+    if (Register == SCRATCH_TRANSMITTER && Sink.Card)
+    {
+        HOST_CHECK((Value & 0xFF) == 1);
+        if ((Value >> 8 & 0xFF) == 11)
+        {
+            Sink.Drive = Value >> 16 & 0xFF;
+        }
+        else
+        {
+            Registers[DIG_BE_EN_CNTL(1)] = Value >> 8 & 0xFF;
+            Sink.Recovered = Sink.Equalized = FALSE;
+        }
+    }
+    else if (Register == SCRATCH_TRANSMITTER)
     {
         Disorder += Running();
         Registers[DIG_BE_EN_CNTL(2)] = Value >> 8 & 0xFF;
@@ -266,6 +458,7 @@ static VOID SetUpCard(VOID)
     UnderflowClock = 0;
     Writes = Starts = Stops = Disorder = 0;
     MonitorPresent = TRUE;
+    RtlZeroMemory(&Sink, sizeof(Sink));
     RtlZeroMemory(&Slave, sizeof(Slave));
     Slave.Clock = Slave.Data = TRUE;
 
@@ -276,6 +469,41 @@ static VOID SetUpCard(VOID)
     Dcn.Atom.Delay = DelayFake;
     Dcn.Atom.Owner = &Now;
     Dcn.QueryTime = TimeFake;
+}
+
+/* The same card, 1080p on a DisplayPort monitor of four lanes at 5.4 Gbit/s, over a link at 2.7 Gbit/s */
+static VOID SetUpDpCard(VOID)
+{
+    SetUpCard();
+    Put(OBJECTS + 24, 0x3113, 2);
+    Put(OBJECTS + 24 + 6, 0x221E, 2);
+    Put(OBJECTS + 0x40, ATOM_RECORD_I2C | 4 << 8 | 0x91 << 16, 4);
+    Put(OBJECTS + 0x44, ATOM_RECORD_HPD | 4 << 8 | 2 << 16, 4);
+
+    Registers[OTG_CONTROL(0)] = 0x80010301;
+    Registers[DIG_BE_CNTL(2)] = Registers[DIG_BE_EN_CNTL(2)] = 0;
+    Registers[DIG_BE_CNTL(1)] = 0x10000200;
+    Registers[DIG_BE_EN_CNTL(1)] = 0x00000101;
+    Registers[DIG_FE_CNTL(1)] = 0x01000000;
+    Registers[DP_PORT(0x2108)] = 0x10;
+    Registers[DP_PORT(0x210B)] = 3;
+    Registers[DP_PORT(0x210C)] = 1;
+    Registers[DP_REFERENCE_CLOCK] = 0x80000;
+    Registers[SCRATCH_TRANSMITTER] = 0x04000101;
+    Registers[SCRATCH_TRANSMITTER + 1] = 27000;
+
+    Sink.Card = Sink.Recovered = Sink.Equalized = TRUE;
+    Sink.CableRate = 0x14;
+    Sink.CableLanes = 4;
+    Sink.Swing = 2;
+    Sink.Emphasis = 1;
+    Sink.Registers[0x000] = 0x12;
+    Sink.Registers[0x001] = 0x14;
+    Sink.Registers[0x002] = 0xC4;
+    Sink.Registers[0x003] = 0x01;
+    Sink.Registers[0x100] = 0x0A;
+    Sink.Registers[0x101] = 0x84;
+    Sink.Registers[0x600] = 1;
 }
 
 static VOID Seal(PUCHAR Block)
@@ -571,6 +799,188 @@ static VOID TestRefusals(VOID)
     HOST_CHECK(Writes == 0);
 }
 
+static BOOLEAN DpPictureRuns(ULONG Rate, ULONG Lanes)
+{
+    SinkFollow();
+    return Sink.Equalized && Running() && (Registers[DP_PORT(0x210C)] & 1) &&
+           Sink.Registers[0x100] == Rate && Sink.Registers[0x101] == (Lanes | 0x80) &&
+           (Registers[OTG_BLANK_CONTROL(0)] & OTG_BLANK_DATA_EN) == 0;
+}
+
+/* Opens the DisplayPort card and works out 2560x1440 at 60 Hz, more than the EDID allows for DVI and HDMI */
+static BOOLEAN OpenDp(PDCN_MODE Mode)
+{
+    EDID_MODES Modes;
+    UCHAR Read[sizeof(Edid)];
+
+    SetUpEdid();
+    HOST_CHECK(DcnOpen(&Dcn) == STATUS_SUCCESS);
+    HOST_CHECK(DcnReadEdid(&Dcn, Read, sizeof(Read)) == sizeof(Read) && RtlEqualMemory(Read, Edid, sizeof(Edid)));
+    HOST_CHECK(!Sink.TransferOpen && !Sink.Owned && Disorder == 0);
+    HOST_CHECK(EdidParse(Read, EDID_BLOCK_SIZE, &Modes) && Modes.MaxPixelClock == 165000);
+    return DcnComputeMode(&Dcn, FindTiming(&Modes, 2560, 1440, 60), &Modes, Mode);
+}
+
+static VOID TestDpSetMode(VOID)
+{
+    DCN_MODE Mode;
+    DCN_MODE Seen;
+
+    SetUpDpCard();
+    HOST_CHECK(OpenDp(&Mode) && !Mode.Hdmi);
+    HOST_CHECK(Dcn.Encoder == 1 && Dcn.FrontEnd == 1 && Dcn.DdcLine == 1 && Dcn.HotPlugPin == 2);
+    HOST_CHECK(DpPictureRuns(0x0A, 4) && PixelClock == 148500);
+
+    HOST_CHECK(DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS);
+    HOST_CHECK(DpPictureRuns(0x14, 4) && PixelClock == 241580 && Disorder == 0);
+    HOST_CHECK(Sink.Registers[0x107] == 0x10 && Sink.Registers[0x108] == 1 && Sink.Registers[0x102] == 0);
+    HOST_CHECK(Sink.Drive == (2 | 1 << 3));
+    DcnReadMode(&Dcn, &Seen);
+    HOST_CHECK(RtlEqualMemory(Seen.Values, Mode.Values, sizeof(Mode.Values)));
+
+    /* The DisplayPort clock divider, object 0x1E, DisplayPort, generator 0; the start of a frame at the start point */
+    HOST_CHECK(Registers[SCRATCH_CLOCK] == 2415800 && Registers[SCRATCH_CLOCK + 1] == 0x00001E0B);
+    HOST_CHECK(Registers[SCRATCH_CLOCK + 2] == 0);
+    HOST_CHECK((Registers[SCRATCH_TRANSMITTER + 2] & 0xFFFFFF) == (0x13 << 16 | 2));
+    HOST_CHECK(Registers[OTG_CONTROL(0)] & 0x1000);
+
+    /* 2720x1481 in all, picture from 112 and 38, sync of 32 and 5 lines, the vertical one negative; 8 bits a colour */
+    HOST_CHECK(Registers[DP_PORT(0x214C)] == (2720 << 16 | 1481) && Registers[DP_PORT(0x214D)] == (112 << 16 | 38));
+    HOST_CHECK(Registers[DP_PORT(0x214E)] == (32 << 16 | 0x8000 | 5));
+    HOST_CHECK(Registers[DP_PORT(0x214F)] == (2560 << 16 | 1440));
+    HOST_CHECK(Registers[DP_PORT(0x2109)] == 0x01000000 && Registers[DP_PORT(0x210A)] == 0x20000000);
+    HOST_CHECK(Registers[DP_PORT(0x2111)] == 0x8000 && Registers[DP_PORT(0x2112)] == 14659);
+    HOST_CHECK((Registers[DP_PORT(0x2110)] & 0xD00) == 0x100);
+    HOST_CHECK(Registers[DP_PORT(0x2113)] == 0x10002000);
+
+    HOST_CHECK(DcnSetMode(&Dcn, &Dcn.Firmware) == STATUS_SUCCESS);
+    HOST_CHECK(DpPictureRuns(0x14, 4) && PixelClock == Dcn.Firmware.PixelClock && Disorder == 0);
+}
+
+static VOID TestDpSlowerLinks(VOID)
+{
+    static const struct
+    {
+        ULONG Rate, Lanes, UsedRate, UsedLanes;
+        NTSTATUS Status;
+    } Cables[] =
+    {
+        { 0x0A, 4, 0x0A, 4, STATUS_SUCCESS },
+        { 0x14, 2, 0x14, 2, STATUS_SUCCESS },
+        /* 2560x1440 does not fit, but the firmware's mode does */
+        { 0x06, 4, 0x06, 4, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE },
+        { 0x0A, 2, 0x0A, 2, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE },
+        { 0x00, 0, 0, 0, STATUS_DEVICE_HARDWARE_ERROR },
+    };
+    DCN_MODE Mode;
+    ULONG Index;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(Cables); Index++)
+    {
+        SetUpDpCard();
+        HOST_CHECK(OpenDp(&Mode));
+        Sink.CableRate = Cables[Index].Rate;
+        Sink.CableLanes = Cables[Index].Lanes;
+        HOST_CHECK(DcnSetMode(&Dcn, &Mode) == Cables[Index].Status);
+        HOST_CHECK(Disorder == 0);
+        if (Cables[Index].Rate != 0)
+            HOST_CHECK(DpPictureRuns(Cables[Index].UsedRate, Cables[Index].UsedLanes));
+        else
+            HOST_CHECK((Registers[DP_PORT(0x210C)] & 1) == 0);
+    }
+
+    /* A monitor that needs the full swing, one that knows neither the third pattern nor spread, one with a long wait */
+    SetUpDpCard();
+    Sink.Swing = 3;
+    Sink.Emphasis = 0;
+    HOST_CHECK(OpenDp(&Mode) && DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS && DpPictureRuns(0x14, 4));
+    HOST_CHECK(Sink.Registers[0x103] == 0x07 && Sink.Registers[0x106] == 0x07);
+    SetUpDpCard();
+    HOST_CHECK(OpenDp(&Mode));
+    Sink.DropsOnce = TRUE;
+    HOST_CHECK(DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS && DpPictureRuns(0x0A, 4) && Disorder == 0);
+    SetUpDpCard();
+    Sink.Registers[0x002] = 0x84;
+    Sink.Registers[0x003] = 0;
+    Sink.Registers[0x00E] = 4;
+    HOST_CHECK(OpenDp(&Mode) && DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS && DpPictureRuns(0x14, 4));
+    HOST_CHECK(Sink.Registers[0x107] == 0 && Registers[DP_PORT(0x2118)] == 1 && Disorder == 0);
+}
+
+static VOID TestDpLimits(VOID)
+{
+    DCN_MODE Mode;
+
+    /* 2560x1440 at 60 Hz fits through two lanes at 5.4 Gbit/s, not through one or through four at 1.62 */
+    SetUpDpCard();
+    Sink.Registers[0x002] = 0xC2;
+    HOST_CHECK(OpenDp(&Mode));
+    SetUpDpCard();
+    Sink.Registers[0x002] = 0xC1;
+    HOST_CHECK(!OpenDp(&Mode));
+    SetUpDpCard();
+    Sink.Registers[0x001] = 0x06;
+    HOST_CHECK(!OpenDp(&Mode));
+    SetUpDpCard();
+    Sink.Registers[0x001] = 0x0A;
+    HOST_CHECK(OpenDp(&Mode) && DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS && Disorder == 0);
+
+    /* Behind an adapter to DVI or HDMI its own limit and that of the monitor's EDID count */
+    SetUpDpCard();
+    Sink.Registers[0x005] = 0x05;
+    HOST_CHECK(!OpenDp(&Mode));
+}
+
+static VOID TestDpMonitorComesAndGoes(VOID)
+{
+    DCN_MODE Mode;
+    ULONG Before;
+
+    SetUpDpCard();
+    HOST_CHECK(OpenDp(&Mode) && DcnSetMode(&Dcn, &Mode) == STATUS_SUCCESS);
+    Before = Registers[SCRATCH_TRANSMITTER];
+    HOST_CHECK(!DcnRestoreLink(&Dcn));
+    HOST_CHECK(Registers[SCRATCH_TRANSMITTER] == Before && DpPictureRuns(0x14, 4));
+
+    /* Switched off and on again, the monitor has forgotten the link */
+    Sink.Registers[0x100] = Sink.Registers[0x101] = 0;
+    HOST_CHECK(DcnRestoreLink(&Dcn));
+    HOST_CHECK(DpPictureRuns(0x14, 4) && PixelClock == 241580 && Disorder == 0);
+
+    MonitorPresent = FALSE;
+    Before = Writes;
+    HOST_CHECK(!DcnRestoreLink(&Dcn) && Writes == Before);
+
+    /* A mode set while it is unplugged shows once it is back */
+    HOST_CHECK(DcnSetMode(&Dcn, &Dcn.Firmware) == STATUS_SUCCESS);
+    HOST_CHECK((Registers[DP_PORT(0x210C)] & 1) == 0);
+    MonitorPresent = TRUE;
+    Sink.Registers[0x100] = Sink.Registers[0x101] = 0;
+    HOST_CHECK(DcnRestoreLink(&Dcn));
+    HOST_CHECK(DpPictureRuns(0x14, 4) && PixelClock == Dcn.Firmware.PixelClock && Disorder == 0);
+}
+
+static VOID TestDpRefusals(VOID)
+{
+    ULONG Case;
+
+    for (Case = 0; Case < 6; Case++)
+    {
+        SetUpDpCard();
+        switch (Case)
+        {
+            case 0: Put(OBJECTS + 24, 0x3114, 2); break; /* a built-in panel */
+            case 1: Registers[DIG_BE_CNTL(1)] |= 0x00050000; break; /* several monitors */
+            case 2: Registers[DP_PORT(0x2117)] = 0x10; break; /* error correction */
+            case 3: Registers[DP_PORT(0x2152)] = 1; break; /* compression */
+            case 4: MonitorPresent = FALSE; break;
+            case 5: Sink.Registers[0x001] = 0x06; Sink.Registers[0x002] = 0xC2; break; /* cannot take what is lit */
+        }
+        HOST_CHECK(DcnOpen(&Dcn) == STATUS_NOT_SUPPORTED);
+        HOST_CHECK(Running() && (Registers[DP_PORT(0x210C)] & 1) && Disorder == 0);
+    }
+}
+
 int main(void)
 {
     TestEdid();
@@ -579,5 +989,10 @@ int main(void)
     TestSetMode();
     TestFailedModeIsUndone();
     TestRefusals();
+    TestDpSetMode();
+    TestDpSlowerLinks();
+    TestDpLimits();
+    TestDpMonitorComesAndGoes();
+    TestDpRefusals();
     return HOST_CHECK_DONE();
 }

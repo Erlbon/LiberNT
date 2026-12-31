@@ -14,6 +14,7 @@
 #define AMDDCN_REGISTERS_SIZE 0x80000
 #define AMDDCN_VENDOR 0x1002
 #define AMDDCN_EDID_SIZE (2 * EDID_BLOCK_SIZE)
+#define AMDDCN_LINK_INTERVAL (-2 * 10000000LL)
 
 #define ACPI_PROVIDER 'ACPI'
 #define VFCT_TABLE_ID 0x54434656
@@ -54,6 +55,8 @@ typedef struct _AMDDCN_CONTEXT
     ULONGLONG FrameBufferLength;
     FAST_MUTEX Lock; /* guards Blanked and the display registers once the device has started */
     BOOLEAN Blanked;
+    PKTHREAD LinkThread;
+    KEVENT StopLinkThread;
     DCN_DEVICE Dcn;
     EDID_MODES Monitor;
     DCN_MODE Modes[SOFTGPU_MAX_DISPLAY_MODES];
@@ -253,6 +256,7 @@ AmdDcnOpen(
     if (Context == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     ExInitializeFastMutex(&Context->Lock);
+    KeInitializeEvent(&Context->StopLinkThread, NotificationEvent, FALSE);
 
     Status = AmdDcnFindResources(DxgkInterface, Context, &Registers);
     if (NT_SUCCESS(Status))
@@ -428,6 +432,50 @@ AmdDcnSetMode(
     return Status;
 }
 
+/* TODO: use the hot plug interrupt instead of looking every two seconds */
+static KSTART_ROUTINE AmdDcnWatchLink;
+
+static
+VOID
+NTAPI
+AmdDcnWatchLink(
+    _In_ PVOID StartContext)
+{
+    PAMDDCN_CONTEXT Context = StartContext;
+    LARGE_INTEGER Interval;
+
+    Interval.QuadPart = AMDDCN_LINK_INTERVAL;
+    while (KeWaitForSingleObject(&Context->StopLinkThread, Executive, KernelMode, FALSE, &Interval) == STATUS_TIMEOUT)
+    {
+        ExAcquireFastMutex(&Context->Lock);
+        if (DcnRestoreLink(&Context->Dcn) && Context->Blanked)
+            DcnSetBlank(&Context->Dcn, TRUE);
+        ExReleaseFastMutex(&Context->Lock);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static
+VOID
+AmdDcnStartLinkThread(
+    _Inout_ PAMDDCN_CONTEXT Context)
+{
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    ASSERT(Context->LinkThread == NULL);
+    Status = PsCreateSystemThread(&Handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, AmdDcnWatchLink, Context);
+    if (!NT_SUCCESS(Status))
+    {
+        DbgPrint("AMDDCN: a monitor that is switched off will stay dark: 0x%08lX\n", Status);
+        return;
+    }
+    Status = ObReferenceObjectByHandle(Handle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                       (PVOID *)&Context->LinkThread, NULL);
+    ASSERT(NT_SUCCESS(Status));
+    ZwClose(Handle);
+}
+
 NTSTATUS
 SoftGpuPlatformValidatePdo(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject)
@@ -506,6 +554,13 @@ SoftGpuPlatformQueryStart(
             return Status;
     }
 
+    if (Context->Dcn.DisplayPort)
+    {
+        DbgPrint("AMDDCN: DisplayPort, %lu lanes at %lu * 270 Mbit/s, up to %lu kHz\n",
+                 Context->Dcn.Lanes, Context->Dcn.LinkRate, Context->Dcn.MaxLinkPixelClock);
+        AmdDcnStartLinkThread(Context);
+    }
+
     Config->CurrentMode = Index;
     Config->Width = Config->Modes[Index].Width;
     Config->Height = Config->Modes[Index].Height;
@@ -546,6 +601,13 @@ SoftGpuPlatformStopScanout(
 
     Context = Device->PlatformContext;
     Device->PlatformContext = NULL;
+
+    if (Context->LinkThread != NULL)
+    {
+        KeSetEvent(&Context->StopLinkThread, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(Context->LinkThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Context->LinkThread);
+    }
 
     /* The basic display driver takes over the picture as the firmware left it */
     Status = DcnSetMode(&Context->Dcn, &Context->Dcn.Firmware);
