@@ -391,7 +391,7 @@ IwlMiniportHaltEx(
 
     IwlStopScanThread(Dev);
     IwlStopDevice(Dev);
-    while (Dev->RxOutstanding)      /* nwifi still holds indicated frames: their pool and buffers must outlive them */
+    while (Dev->Busy)               /* nwifi still holds indicated frames: their pool and buffers must outlive them */
         NdisMSleep(10000);
     IwlReleaseDevice(Dev);
 }
@@ -426,12 +426,18 @@ IwlMiniportSendNetBufferLists(
 
     ASSERT(Dev->AdapterHandle != NULL);
 
+    IwlHold(Dev);
     /* nwifi sends 802.11 frames (EAPOL and data), one buffer per list; IwlTxData refuses what does not fit a Tx slot */
     for (Nbl = NetBufferLists; Nbl; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl))
     {
         if (Dev->Removed)
         {
             NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_NOT_ACCEPTED;
+            continue;
+        }
+        if (Dev->PauseState != IWL_PAUSE_RUNNING)
+        {
+            NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_PAUSED;
             continue;
         }
 
@@ -466,6 +472,7 @@ IwlMiniportSendNetBufferLists(
     NdisMSendNetBufferListsComplete(Dev->AdapterHandle, NetBufferLists,
                                     (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) ?
                                     NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
+    IwlRelease(Dev);
 }
 
 /* IwlMiniportSendNetBufferLists completes every list before it returns, so there is never one to cancel */
@@ -517,30 +524,6 @@ IwlMiniportReturnNetBufferLists(
 }
 
 static
-NDIS_STATUS
-NTAPI
-IwlMiniportPauseEx(
-    _In_ NDIS_HANDLE MiniportAdapterContext,
-    _In_ PNDIS_MINIPORT_PAUSE_PARAMETERS PauseParameters)
-{
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(PauseParameters);
-    return NDIS_STATUS_SUCCESS;
-}
-
-static
-NDIS_STATUS
-NTAPI
-IwlMiniportRestartEx(
-    _In_ NDIS_HANDLE MiniportAdapterContext,
-    _In_ PNDIS_MINIPORT_RESTART_PARAMETERS RestartParameters)
-{
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(RestartParameters);
-    return NDIS_STATUS_SUCCESS;
-}
-
-static
 VOID
 NTAPI
 IwlMiniportUnload(
@@ -575,8 +558,8 @@ DriverEntry(
     Characteristics.HaltHandlerEx = IwlMiniportHaltEx;
     Characteristics.ShutdownHandlerEx = IwlMiniportShutdownEx;
     Characteristics.UnloadHandler = IwlMiniportUnload;
-    Characteristics.PauseHandler = IwlMiniportPauseEx;
-    Characteristics.RestartHandler = IwlMiniportRestartEx;
+    Characteristics.PauseHandler = IwlMiniportPause;
+    Characteristics.RestartHandler = IwlMiniportRestart;
     Characteristics.OidRequestHandler = IwlMiniportOidRequest;
     Characteristics.CancelOidRequestHandler = IwlMiniportCancelOidRequest;
     Characteristics.SendNetBufferListsHandler = IwlMiniportSendNetBufferLists;

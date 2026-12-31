@@ -172,11 +172,11 @@ IwlBeRelease(_In_ IWLBE_DEVICE *Dev)
 
     ASSERT(!Dev->Owned);
     ASSERT(!Wlan->ScanThread);
-    ASSERT(!Wlan->RxOutstanding);
 
     /* This also waits for the DPC, which reads the memory freed after it */
     if (Wlan->InterruptHandle)
         NdisMDeregisterInterruptEx(Wlan->InterruptHandle);
+    ASSERT(!Wlan->Busy);
     IwlBeFreeDma(Dev);
     IwlBeDropHeldFrames(Dev);
     if (Dev->SessionWork)
@@ -212,7 +212,7 @@ IwlBeHaltEx(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ NDIS_HALT_ACTION HaltA
     if (Dev->Owned)
         IwlBeStop(Dev);
     /* The system still holds frames, whose pool must outlive them */
-    while (Dev->Wlan.RxOutstanding)
+    while (Dev->Wlan.Busy)
         NdisMSleep(10000);
     IwlBeRelease(Dev);
 }
@@ -351,26 +351,6 @@ IwlBeShutdownEx(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ NDIS_SHUTDOWN_ACTI
         IwlBeStop(Dev);
 }
 
-static
-NDIS_STATUS
-NTAPI
-IwlBePause(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ PNDIS_MINIPORT_PAUSE_PARAMETERS PauseParameters)
-{
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(PauseParameters);
-    return NDIS_STATUS_SUCCESS;
-}
-
-static
-NDIS_STATUS
-NTAPI
-IwlBeRestart(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ PNDIS_MINIPORT_RESTART_PARAMETERS RestartParameters)
-{
-    UNREFERENCED_PARAMETER(MiniportAdapterContext);
-    UNREFERENCED_PARAMETER(RestartParameters);
-    return NDIS_STATUS_SUCCESS;
-}
-
 /* iwl7000's answers are right for this card too, but for the name */
 static
 NDIS_STATUS
@@ -441,15 +421,17 @@ IwlBeSendLists(
 
     UNREFERENCED_PARAMETER(PortNumber);
 
+    IwlHold(&Dev->Wlan);
     for (List = NetBufferLists; List; List = NET_BUFFER_LIST_NEXT_NBL(List))
     {
-        Status = NDIS_STATUS_SUCCESS;
+        Status = Dev->Wlan.PauseState == IWL_PAUSE_RUNNING ? NDIS_STATUS_SUCCESS : NDIS_STATUS_PAUSED;
         for (Buffer = NET_BUFFER_LIST_FIRST_NB(List); Buffer && Status == NDIS_STATUS_SUCCESS; Buffer = NET_BUFFER_NEXT_NB(Buffer))
             Status = IwlBeSendFrame(Dev, List, Buffer);
         NET_BUFFER_LIST_STATUS(List) = Status;
     }
     NdisMSendNetBufferListsComplete(Dev->Wlan.AdapterHandle, NetBufferLists,
                                     (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
+    IwlRelease(&Dev->Wlan);
 }
 
 static
@@ -503,8 +485,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     Characteristics.InitializeHandlerEx = IwlBeInitializeEx;
     Characteristics.HaltHandlerEx = IwlBeHaltEx;
     Characteristics.UnloadHandler = IwlBeUnload;
-    Characteristics.PauseHandler = IwlBePause;
-    Characteristics.RestartHandler = IwlBeRestart;
+    Characteristics.PauseHandler = IwlMiniportPause;
+    Characteristics.RestartHandler = IwlMiniportRestart;
     Characteristics.OidRequestHandler = IwlBeOidRequest;
     Characteristics.SendNetBufferListsHandler = IwlBeSendLists;
     Characteristics.ReturnNetBufferListsHandler = IwlBeReturn;

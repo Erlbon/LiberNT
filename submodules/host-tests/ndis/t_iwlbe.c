@@ -90,7 +90,9 @@ static ULONG Indicated[64], IndicatedCount, ReceivedLength, ReceivedFrames, Comp
 static UCHAR Received[2048];
 static BOOLEAN KeepReceived;
 static PNET_BUFFER_LIST Kept;
-static ULONG Exemption;
+static NDIS_MINIPORT_DRIVER_CHARACTERISTICS Miniport;
+static ULONG Exemption, PauseCompletions;
+static BOOLEAN PauseInIndication;
 static LONG Pools, InterruptRegistered, WorkItems;
 static NDIS_IO_WORKITEM_ROUTINE Work;
 static CHAR Order[256];                 /* the first payload byte of the frames that the system got */
@@ -826,6 +828,19 @@ VOID NTAPI NdisFreeNetBufferList(PNET_BUFFER_LIST List)
     free(CONTAINING_RECORD(List, LIST, List));
 }
 
+VOID NTAPI NdisMPauseComplete(NDIS_HANDLE Adapter)
+{
+    HOST_CHECK(Adapter == &Card);
+    PauseCompletions++;
+}
+
+static NDIS_STATUS Pause(VOID)
+{
+    NDIS_MINIPORT_PAUSE_PARAMETERS Parameters = {0};
+
+    return Miniport.PauseHandler(Device, &Parameters);
+}
+
 VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE Adapter, PNET_BUFFER_LIST List, NDIS_PORT_NUMBER Port, ULONG Count, ULONG Flags)
 {
     PNET_BUFFER Buffer = NET_BUFFER_LIST_FIRST_NB(List);
@@ -840,6 +855,17 @@ VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE Adapter, PNET_BUFFER_L
     {
         HOST_CHECK(!Kept);
         Kept = List;
+    }
+    else if (PauseInIndication)
+    {
+        /* Another processor pauses the adapter while this frame is on its way up */
+        PauseInIndication = FALSE;
+        HostIrql = PASSIVE_LEVEL;
+        HOST_CHECK(Pause() == NDIS_STATUS_PENDING);
+        HostIrql = DISPATCH_LEVEL;
+        Count = PauseCompletions;
+        IwlBeReturn(Device, List, 0);
+        HOST_CHECK(PauseCompletions == Count);
     }
     else
     {
@@ -994,7 +1020,11 @@ VOID NTAPI NdisWriteConfiguration(PNDIS_STATUS Status, NDIS_HANDLE Configuration
 
 VOID NTAPI NdisCloseConfiguration(NDIS_HANDLE Configuration) { }
 NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath, NDIS_HANDLE Context,
-                                              PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle) { return NDIS_STATUS_FAILURE; }
+                                              PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle)
+{
+    Miniport = *Characteristics;
+    return NDIS_STATUS_SUCCESS;
+}
 VOID NTAPI NdisMDeregisterMiniportDriver(NDIS_HANDLE Handle) { }
 
 NTSTATUS NTAPI ZwCreateFile(PHANDLE Handle, ACCESS_MASK Access, POBJECT_ATTRIBUTES Attributes, PIO_STATUS_BLOCK IoStatus, PLARGE_INTEGER AllocationSize,
@@ -1048,7 +1078,8 @@ static VOID NewCard(VOID)
     Ordered = 0;
     memset(&Fw, 0, sizeof(Fw));
     Logged = SentFrames = IndicatedCount = ReceivedFrames = CompletedLists = 0;
-    Exemption = 0;
+    Exemption = PauseCompletions = 0;
+    PauseInIndication = FALSE;
     KeepReceived = FALSE;
     Booted = FALSE;
     WfpmControl = Chick = Boots = DmaActive = EarlyDoorbells = OwnAttempts = ArenaUsed = 0;
@@ -1980,6 +2011,46 @@ static VOID TestStart(VOID)
     Expect("address 06-00-aa-bb-cc-dd");
 }
 
+static VOID Restart(VOID)
+{
+    NDIS_MINIPORT_RESTART_PARAMETERS Parameters = {0};
+
+    HOST_CHECK(Miniport.RestartHandler(Device, &Parameters) == NDIS_STATUS_SUCCESS);
+}
+
+/* The NDIS pause contract: no data up or down while paused, and the pause ends once every frame is back */
+static VOID TestPause(VOID)
+{
+    ULONG Frames;
+
+    NewCard();
+    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(Pause() == NDIS_STATUS_SUCCESS);
+    ReceiveData(1, 1, FALSE, ENCRYPTED, FALSE);
+    HOST_CHECK(!ReceivedFrames);
+    Frames = SentFrames;
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_PAUSED && SentFrames == Frames);
+    Restart();
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_SUCCESS);
+    ReceiveData(1, 2, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(1);
+
+    /* The system holds a frame */
+    KeepReceived = TRUE;
+    ReceiveData(1, 3, FALSE, ENCRYPTED, FALSE);
+    KeepReceived = FALSE;
+    HOST_CHECK(Kept && Pause() == NDIS_STATUS_PENDING && !PauseCompletions);
+    Miniport.ReturnNetBufferListsHandler(Device, Kept, 0);
+    Kept = NULL;
+    HOST_CHECK(PauseCompletions == 1);
+    Restart();
+
+    PauseInIndication = TRUE;
+    ReceiveData(1, 4, FALSE, ENCRYPTED, FALSE);
+    HOST_CHECK(!PauseInIndication && PauseCompletions == 2);
+    Halt();
+}
+
 static VOID TestFailures(VOID)
 {
     LONG i;
@@ -2096,7 +2167,9 @@ int main(void)
     FileLength = (ULONG)fread(File, 1, sizeof(File), Input);
     fclose(Input);
 
+    HOST_CHECK(UnusedDriverEntry(NULL, NULL) == NDIS_STATUS_SUCCESS);
     TestStart();
+    TestPause();
     TestConnection(6, FALSE, FALSE);
     TestConnection(36, TRUE, FALSE);
     TestConnection(6, FALSE, TRUE);

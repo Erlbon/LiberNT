@@ -987,8 +987,8 @@ IwlConnect(IWL_DEVICE *Dev)
 /*
  * A data frame from the AP (EAPOL included), straight from the Rx DPC: IwlBuildDataRx makes the plain
  * 802.11 frame nwifi takes, which goes up in a net buffer list of its own from the device pool; a drop
- * is counted in Dev->RxData. IwlFreeRxNbl frees the list when nwifi returns it (Dev->RxOutstanding
- * counts them, halt waits for 0). The buffer and MDL are kept in the list's context.
+ * is counted in Dev->RxData. IwlFreeRxNbl frees the list when nwifi returns it, which a pause and a
+ * halt wait for. The buffer and MDL are kept in the list's context.
  */
 typedef struct _IWL_RX_NBL_CONTEXT
 {
@@ -1018,8 +1018,9 @@ IwlRxNewPn(IWL_DEVICE *Dev, const UCHAR *Frame)
     return TRUE;
 }
 
+static
 VOID
-IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
+IwlIndicateFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
 {
     PUCHAR Buffer;
     PNET_BUFFER_LIST Nbl = NULL;
@@ -1058,8 +1059,17 @@ IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
     InterlockedExchangeAdd64(&Dev->RxBytes, OutLength);
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Buffer = Buffer;
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Mdl = Mdl;
-    InterlockedIncrement(&Dev->RxOutstanding);
+    IwlHold(Dev);
     NdisMIndicateReceiveNetBufferLists(Dev->AdapterHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
+}
+
+VOID
+IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
+{
+    IwlHold(Dev);
+    if (Dev->PauseState == IWL_PAUSE_RUNNING)
+        IwlIndicateFrame(Dev, Frame, Length, Status);
+    IwlRelease(Dev);
 }
 
 VOID
@@ -1070,7 +1080,7 @@ IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
     NdisFreeNetBufferList(Nbl);
     NdisFreeMdl(Context.Mdl);
     ExFreePoolWithTag(Context.Buffer, IWL_TAG);
-    InterlockedDecrement(&Dev->RxOutstanding);
+    IwlRelease(Dev);
 }
 
 /*
