@@ -73,6 +73,12 @@ host_c_test(NAME dxgkrnl.dependent_engine_reset SOURCE t_dependent_engine_reset.
 host_c_test(NAME dxgkrnl.reset_suffix_terminal SOURCE t_reset_suffix_terminal.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.softgpu_acpi_panel SOURCE t_softgpu_acpi_panel.c COMPONENT softgpu)
 host_c_test(NAME dxgkrnl.tegradc SOURCE t_tegradc.c COMPONENT softgpu)
+host_c_test(NAME dxgkrnl.radeon_bios SOURCE t_radeon_bios.c
+            OPTIONS -fsanitize=address,undefined
+            LIBS -fsanitize=address,undefined)
+host_c_test(NAME dxgkrnl.radeon_regs SOURCE t_radeon_regs.c
+            OPTIONS -fsanitize=address,undefined
+            LIBS -fsanitize=address,undefined)
 host_c_test(NAME dxgkrnl.amddcn_atom SOURCE t_amddcn_atom.c
             OPTIONS -fsanitize=address,undefined
             LIBS -fsanitize=address,undefined)
