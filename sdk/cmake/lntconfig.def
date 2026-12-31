@@ -323,13 +323,13 @@ config ENABLE_IWL7000
       and 3168 PCIe Wi-Fi chips.
 
 config ENABLE_IWLBE
-    prompt "Intel Wi-Fi 7 BE201 driver (start-up test only)"
+    prompt "Intel Wi-Fi 7 BE201 driver (untested on hardware)"
     type bool
     default n
     help
-      Build the iwlbe miniport for the Intel Wi-Fi 7 BE201. It starts the
-      card's firmware once, records the answer and stops the card. It cannot
-      scan or connect.
+      Build the iwlbe miniport for the Intel Wi-Fi 7 BE201, on amd64 only.
+      It scans and connects to open and WPA2-PSK networks, with 802.11n and
+      802.11ac rates. It has never run on a real BE201.
 
 config RDPSERVER_CONFIG_DIR
     prompt "RDP console server private configuration directory"

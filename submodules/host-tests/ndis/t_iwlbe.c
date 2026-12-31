@@ -54,6 +54,8 @@ static struct
     ULONG Answers;              /* how many commands are answered before the firmware hangs */
     BOOLEAN Unordered;          /* other messages come before the answer to a command */
     BOOLEAN NoAck, RefuseAuth, Hidden, NoQueue, Open, SpeedsOff, NoSession;
+    BOOLEAN AirClearsOnSleep;   /* the frames in flight get acknowledged while the driver sleeps */
+    BOOLEAN Rekeying;           /* no frame queued before may be unsent when the pairwise key goes */
     ULONG Channel, Skus, Widths;        /* abilities in the card's memory, and the widths its channels may have */
     UCHAR Offer[128], Grant[128];       /* the access point's elements for the newer rates in its beacon and its answer */
     ULONG OfferLength, GrantLength;
@@ -88,6 +90,9 @@ static ULONG Indicated[64], IndicatedCount, ReceivedLength, ReceivedFrames, Comp
 static UCHAR Received[2048];
 static BOOLEAN KeepReceived;
 static PNET_BUFFER_LIST Kept;
+static NDIS_MINIPORT_DRIVER_CHARACTERISTICS Miniport;
+static ULONG Exemption, PauseCompletions;
+static BOOLEAN PauseInIndication;
 static LONG Pools, InterruptRegistered, WorkItems;
 static NDIS_IO_WORKITEM_ROUTINE Work;
 static CHAR Order[256];                 /* the first payload byte of the frames that the system got */
@@ -549,6 +554,7 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
             HOST_CHECK(Length == 80 && Fw.Station && Fw.MacAid && Data[4] == 1 << IWL_AP_STA_ID);
             i = 1 << (Data[8] + (Data[12] & 0x40 ? 0 : 4));
             HOST_CHECK(!!(Fw.Keys & i) == (IwlGet32(Data) == 3) && (Data[12] & 7) == 2);
+            HOST_CHECK(!Card.Rekeying || IwlGet32(Data) != 3 || (Data[12] & 0x40) || Fw.Queue[1].Done == Fw.Queue[1].Read);
             Fw.Keys ^= i;
             break;
         case 0x10D: HOST_CHECK(Length == 1948); break;
@@ -736,6 +742,11 @@ VOID NTAPI NdisMSleep(ULONG Microseconds)
         IwlBeReturn(Device, Kept, 0);
         Kept = NULL;
     }
+    if (Card.AirClearsOnSleep)
+    {
+        Card.AirClearsOnSleep = FALSE;
+        Acknowledge(1, Fw.Queue[1].Read);
+    }
     Interrupt();
     /* The system's worker runs while the driver's own thread sleeps outside a command */
     if (Work && !Device->CommandBusy)
@@ -817,6 +828,19 @@ VOID NTAPI NdisFreeNetBufferList(PNET_BUFFER_LIST List)
     free(CONTAINING_RECORD(List, LIST, List));
 }
 
+VOID NTAPI NdisMPauseComplete(NDIS_HANDLE Adapter)
+{
+    HOST_CHECK(Adapter == &Card);
+    PauseCompletions++;
+}
+
+static NDIS_STATUS Pause(VOID)
+{
+    NDIS_MINIPORT_PAUSE_PARAMETERS Parameters = {0};
+
+    return Miniport.PauseHandler(Device, &Parameters);
+}
+
 VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE Adapter, PNET_BUFFER_LIST List, NDIS_PORT_NUMBER Port, ULONG Count, ULONG Flags)
 {
     PNET_BUFFER Buffer = NET_BUFFER_LIST_FIRST_NB(List);
@@ -831,6 +855,17 @@ VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE Adapter, PNET_BUFFER_L
     {
         HOST_CHECK(!Kept);
         Kept = List;
+    }
+    else if (PauseInIndication)
+    {
+        /* Another processor pauses the adapter while this frame is on its way up */
+        PauseInIndication = FALSE;
+        HostIrql = PASSIVE_LEVEL;
+        HOST_CHECK(Pause() == NDIS_STATUS_PENDING);
+        HostIrql = DISPATCH_LEVEL;
+        Count = PauseCompletions;
+        IwlBeReturn(Device, List, 0);
+        HOST_CHECK(PauseCompletions == Count);
     }
     else
     {
@@ -985,7 +1020,11 @@ VOID NTAPI NdisWriteConfiguration(PNDIS_STATUS Status, NDIS_HANDLE Configuration
 
 VOID NTAPI NdisCloseConfiguration(NDIS_HANDLE Configuration) { }
 NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath, NDIS_HANDLE Context,
-                                              PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle) { return NDIS_STATUS_FAILURE; }
+                                              PNDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics, PNDIS_HANDLE Handle)
+{
+    Miniport = *Characteristics;
+    return NDIS_STATUS_SUCCESS;
+}
 VOID NTAPI NdisMDeregisterMiniportDriver(NDIS_HANDLE Handle) { }
 
 NTSTATUS NTAPI ZwCreateFile(PHANDLE Handle, ACCESS_MASK Access, POBJECT_ATTRIBUTES Attributes, PIO_STATUS_BLOCK IoStatus, PLARGE_INTEGER AllocationSize,
@@ -1039,6 +1078,8 @@ static VOID NewCard(VOID)
     Ordered = 0;
     memset(&Fw, 0, sizeof(Fw));
     Logged = SentFrames = IndicatedCount = ReceivedFrames = CompletedLists = 0;
+    Exemption = PauseCompletions = 0;
+    PauseInIndication = FALSE;
     KeepReceived = FALSE;
     Booted = FALSE;
     WfpmControl = Chick = Boots = DmaActive = EarlyDoorbells = OwnAttempts = ArenaUsed = 0;
@@ -1149,6 +1190,7 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     static UCHAR Frame[2048];
     PMDL First = IoAllocateMdl(Frame, 24 + 16, FALSE, FALSE, NULL), Second = IoAllocateMdl(Frame + 40, Length - 40, FALSE, FALSE, NULL);
     static LIST Memory;
+    static DOT11_EXTSTA_SEND_CONTEXT Context;
     ULONG i, Before = CompletedLists;
 
     for (i = 0; i < Length; i++)
@@ -1165,6 +1207,8 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     MmBuildMdlForNonPagedPool(Second);
     First->Next = Second;
     MakeList(&Memory, First, 0, Length);
+    Context.usExemptionActionType = (USHORT)Exemption;
+    NET_BUFFER_LIST_INFO(&Memory.List, MediaSpecificInformation) = &Context;
     IwlBeSendLists(Device, &Memory.List, 0, 0);
     HOST_CHECK(CompletedLists == Before + 1);
     if (NET_BUFFER_LIST_STATUS(&Memory.List) == NDIS_STATUS_SUCCESS)
@@ -1301,6 +1345,14 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
         HOST_CHECK(!Device->CommandBuffer[i]);
 
     HOST_CHECK(Send(FALSE, 1500) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    /* With a pairwise key only what nwifi sends exempt stays in the clear: a rekey is answered encrypted */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_ALWAYS;
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && (SentFlags & 2));
+    HOST_CHECK(Send(FALSE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE;
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_NO_EXEMPTION;
     ReceiveData(1, 2, FALSE, ENCRYPTED, FALSE);
     CheckReceived(2);
     ReceiveData(2, 3, FALSE, ENCRYPTED, FALSE);
@@ -1334,7 +1386,18 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
     HOST_CHECK(i == 118);
 
     /* New keys replace the old ones, and a scan does not end the connection */
+    Acknowledge(1, Fw.Queue[1].Read);
+    Interrupt();
+    /* Message 4 of a rekey is still queued when the new pairwise key is set: it has to leave with the old one */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Card.Rekeying = Card.AirClearsOnSleep = TRUE;
+    HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    Card.Rekeying = Card.AirClearsOnSleep = FALSE;
+    /* A card that sends nothing any more does not keep the new key out */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
     Card.NoAck = FALSE;
+    Acknowledge(1, Fw.Queue[1].Read);
+    Interrupt();
     HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS && SetKey(TRUE, 2) == NDIS_STATUS_SUCCESS && Fw.Keys == 0x16);
     IwlQueueScan(&Device->Wlan, &Params);
     RunThread();
@@ -1948,6 +2011,46 @@ static VOID TestStart(VOID)
     Expect("address 06-00-aa-bb-cc-dd");
 }
 
+static VOID Restart(VOID)
+{
+    NDIS_MINIPORT_RESTART_PARAMETERS Parameters = {0};
+
+    HOST_CHECK(Miniport.RestartHandler(Device, &Parameters) == NDIS_STATUS_SUCCESS);
+}
+
+/* The NDIS pause contract: no data up or down while paused, and the pause ends once every frame is back */
+static VOID TestPause(VOID)
+{
+    ULONG Frames;
+
+    NewCard();
+    HOST_CHECK(Start() && Connect() && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    HOST_CHECK(Pause() == NDIS_STATUS_SUCCESS);
+    ReceiveData(1, 1, FALSE, ENCRYPTED, FALSE);
+    HOST_CHECK(!ReceivedFrames);
+    Frames = SentFrames;
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_PAUSED && SentFrames == Frames);
+    Restart();
+    HOST_CHECK(Send(FALSE, 100) == NDIS_STATUS_SUCCESS);
+    ReceiveData(1, 2, FALSE, ENCRYPTED, FALSE);
+    CheckReceived(1);
+
+    /* The system holds a frame */
+    KeepReceived = TRUE;
+    ReceiveData(1, 3, FALSE, ENCRYPTED, FALSE);
+    KeepReceived = FALSE;
+    HOST_CHECK(Kept && Pause() == NDIS_STATUS_PENDING && !PauseCompletions);
+    Miniport.ReturnNetBufferListsHandler(Device, Kept, 0);
+    Kept = NULL;
+    HOST_CHECK(PauseCompletions == 1);
+    Restart();
+
+    PauseInIndication = TRUE;
+    ReceiveData(1, 4, FALSE, ENCRYPTED, FALSE);
+    HOST_CHECK(!PauseInIndication && PauseCompletions == 2);
+    Halt();
+}
+
 static VOID TestFailures(VOID)
 {
     LONG i;
@@ -2064,7 +2167,9 @@ int main(void)
     FileLength = (ULONG)fread(File, 1, sizeof(File), Input);
     fclose(Input);
 
+    HOST_CHECK(UnusedDriverEntry(NULL, NULL) == NDIS_STATUS_SUCCESS);
     TestStart();
+    TestPause();
     TestConnection(6, FALSE, FALSE);
     TestConnection(36, TRUE, FALSE);
     TestConnection(6, FALSE, TRUE);

@@ -471,19 +471,15 @@ IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bss
 }
 
 /*
- * How a frame IwlDataTxOk took leaves: EAPOL in the clear (nwifi sends it exempt from encryption),
- * other data encrypted with the pairwise key once there is one. On a secure connection data before
- * the key is refused (returns FALSE) so nothing leaks in the clear; an open connection sends in the clear.
+ * How a frame IwlDataTxOk took leaves: encrypted with the pairwise key once there is one, except EAPOL that
+ * nwifi sends exempt (the first handshake, and message 3 again; a rekey it answers encrypted). On a secure
+ * connection data before the key is refused (returns FALSE) so nothing leaks in the clear.
  */
 BOOLEAN
-IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect)
+IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Exempt, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect)
 {
-    *Protect = FALSE;
-    if (Eapol)
-        return TRUE;
-    if (PairwiseKey)
-        *Protect = TRUE;
-    return PairwiseKey || !Secure;
+    *Protect = PairwiseKey && !(Eapol && Exempt);
+    return Eapol || PairwiseKey || !Secure;
 }
 
 /* ---- the connect thread: needs the NT kernel and the card, built only ---- */
@@ -991,8 +987,8 @@ IwlConnect(IWL_DEVICE *Dev)
 /*
  * A data frame from the AP (EAPOL included), straight from the Rx DPC: IwlBuildDataRx makes the plain
  * 802.11 frame nwifi takes, which goes up in a net buffer list of its own from the device pool; a drop
- * is counted in Dev->RxData. IwlFreeRxNbl frees the list when nwifi returns it (Dev->RxOutstanding
- * counts them, halt waits for 0). The buffer and MDL are kept in the list's context.
+ * is counted in Dev->RxData. IwlFreeRxNbl frees the list when nwifi returns it, which a pause and a
+ * halt wait for. The buffer and MDL are kept in the list's context.
  */
 typedef struct _IWL_RX_NBL_CONTEXT
 {
@@ -1022,8 +1018,9 @@ IwlRxNewPn(IWL_DEVICE *Dev, const UCHAR *Frame)
     return TRUE;
 }
 
+static
 VOID
-IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
+IwlIndicateFrame(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
 {
     PUCHAR Buffer;
     PNET_BUFFER_LIST Nbl = NULL;
@@ -1062,8 +1059,17 @@ IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
     InterlockedExchangeAdd64(&Dev->RxBytes, OutLength);
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Buffer = Buffer;
     ((IWL_RX_NBL_CONTEXT *)NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl))->Mdl = Mdl;
-    InterlockedIncrement(&Dev->RxOutstanding);
+    IwlHold(Dev);
     NdisMIndicateReceiveNetBufferLists(Dev->AdapterHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
+}
+
+VOID
+IwlIndicateData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length, ULONG Status)
+{
+    IwlHold(Dev);
+    if (Dev->PauseState == IWL_PAUSE_RUNNING)
+        IwlIndicateFrame(Dev, Frame, Length, Status);
+    IwlRelease(Dev);
 }
 
 VOID
@@ -1074,7 +1080,7 @@ IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
     NdisFreeNetBufferList(Nbl);
     NdisFreeMdl(Context.Mdl);
     ExFreePoolWithTag(Context.Buffer, IWL_TAG);
-    InterlockedDecrement(&Dev->RxOutstanding);
+    IwlRelease(Dev);
 }
 
 /*
@@ -1083,9 +1089,10 @@ IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
  * (RESOURCES, and the sender backs off). A full ring is RESOURCES too.
  */
 NDIS_STATUS
-IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
+IwlTxData(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl, const UCHAR *Frame, ULONG Length)
 {
-    BOOLEAN Protect, Eapol;
+    PDOT11_EXTSTA_SEND_CONTEXT Context = NET_BUFFER_LIST_INFO(Nbl, MediaSpecificInformation);
+    BOOLEAN Protect, Eapol, Exempt;
     NDIS_STATUS Status;
 
     if (Dev->MlmeState != IWL_MLME_CONNECTED)
@@ -1093,7 +1100,8 @@ IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
     if (!IwlDataTxOk(Frame, Length, Dev->MacAddress, Dev->ConnBssid))
         return NDIS_STATUS_NOT_SUPPORTED;
     Eapol = RtlEqualMemory(Frame + IWL_HDR_SIZE_NONQOS, IwlEapolSnap, sizeof(IwlEapolSnap));
-    if (!IwlDataTxProtect(Eapol, Dev->ConnSecure, Dev->PairwiseKey != 0, &Protect))
+    Exempt = Context && Context->usExemptionActionType == DOT11_EXEMPT_ALWAYS;
+    if (!IwlDataTxProtect(Eapol, Exempt, Dev->ConnSecure, Dev->PairwiseKey != 0, &Protect))
         return NDIS_STATUS_INVALID_STATE;
     if (Dev->Tx.CmdPending)
         return NDIS_STATUS_RESOURCES;

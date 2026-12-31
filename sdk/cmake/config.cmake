@@ -313,7 +313,7 @@ option(ENABLE_RTW8852BS "Whether to build the Realtek RTL8852BS SDIO Wi-Fi drive
 
 option(ENABLE_IWL7000 "Whether to build the Intel Wireless 7265/3168 PCIe Wi-Fi driver." OFF)
 
-option(ENABLE_IWLBE "Whether to build the Intel Wi-Fi 7 BE201 driver, which only tests the card's start-up." OFF)
+option(ENABLE_IWLBE "Whether to build the Intel Wi-Fi 7 BE201 driver, amd64 only and never run on a real card." OFF)
 
 set(RDPSERVER_CONFIG_DIR "" CACHE PATH
     "Directory with a private rdpserver.ini for the RDP console server")

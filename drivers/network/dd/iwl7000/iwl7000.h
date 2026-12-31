@@ -594,7 +594,8 @@ typedef struct _IWL_DEVICE
     KEVENT KeyDone;
 
     NDIS_HANDLE RxNblPool;              /* the data frames indicated to nwifi */
-    volatile LONG RxOutstanding;        /* indicated lists nwifi has not returned yet: halt waits for 0 */
+    volatile LONG Busy;                 /* sends, receive indications and lists not yet returned: pause and halt wait for 0 */
+    volatile LONG PauseState;           /* IWL_PAUSE_* */
     volatile LONG RxData[IWL_RX_DATA_KINDS];    /* data frames by IwlBuildDataRx verdict; [IWL_RX_DATA_OK] = indicated */
     volatile LONG LqValid;              /* the link quality command is in: data frames use the firmware rate table */
     volatile LONG LinkSpeed;            /* the first rate of the table in units of 100 bps while connected, else 0 */
@@ -611,6 +612,10 @@ typedef struct _IWL_DEVICE
 #define IWL_MLME_IDLE       0
 #define IWL_MLME_CONNECTING 1
 #define IWL_MLME_CONNECTED  2
+
+#define IWL_PAUSE_RUNNING   0
+#define IWL_PAUSE_PAUSING   1
+#define IWL_PAUSE_PAUSED    2
 
 /* iwl7000_load.c */
 NDIS_STATUS IwlStartFirmware(IWL_DEVICE *Dev, const IWL_FW_IMAGE *Image, ULONG PhyConfig);
@@ -649,6 +654,10 @@ ULONG IwlTxAntennaFlag(const IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
 NDIS_STATUS IwlSetGeneralAttributes(IWL_DEVICE *Dev);
 NDIS_STATUS NTAPI IwlMiniportOidRequest(NDIS_HANDLE MiniportAdapterContext, PNDIS_OID_REQUEST OidRequest);
 VOID NTAPI IwlMiniportCancelOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId);
+VOID IwlHold(IWL_DEVICE *Dev);
+VOID IwlRelease(IWL_DEVICE *Dev);
+NDIS_STATUS NTAPI IwlMiniportPause(NDIS_HANDLE MiniportAdapterContext, PNDIS_MINIPORT_PAUSE_PARAMETERS PauseParameters);
+NDIS_STATUS NTAPI IwlMiniportRestart(NDIS_HANDLE MiniportAdapterContext, PNDIS_MINIPORT_RESTART_PARAMETERS RestartParameters);
 
 /* iwl7000_scan.c */
 NDIS_STATUS IwlSendScanConfig(IWL_DEVICE *Dev, const IWL_FIRMWARE *Fw);
@@ -694,9 +703,9 @@ VOID IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl);
 ULONG IwlBuildEapolRx(PUCHAR Out, const UCHAR *In, ULONG Length, ULONG Header);
 ULONG IwlBuildDataRx(PUCHAR Out, const UCHAR *Frame, ULONG Length, ULONG Status, const UCHAR *Own, const UCHAR *Bssid, BOOLEAN Secure, PULONG OutLength);
 BOOLEAN IwlEapolTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
-NDIS_STATUS IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length);
+NDIS_STATUS IwlTxData(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl, const UCHAR *Frame, ULONG Length);
 BOOLEAN IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bssid);
-BOOLEAN IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect);
+BOOLEAN IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Exempt, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect);
 NDIS_STATUS IwlDecodeKey(NDIS_OID Oid, PVOID Buffer, ULONG Length, const UCHAR *Bssid, IWL_KEY_REQUEST *Req);
 NDIS_STATUS IwlSetKey(IWL_DEVICE *Dev, NDIS_OID Oid, PVOID Buffer, ULONG Length);
 NDIS_STATUS IwlSetPhyContext(IWL_DEVICE *Dev, ULONG Channel);

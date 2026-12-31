@@ -798,6 +798,31 @@ IwlBeReclaim(IWLBE_DEVICE *Dev, ULONG QueueId, ULONG Index)
     NdisReleaseSpinLock(&Dev->TxLock);
 }
 
+/* Waits, for at most a second, until the card is done with the frames that are queued now */
+VOID
+IwlBeDrainQueue(IWLBE_DEVICE *Dev, IWLBE_QUEUE_USE Use)
+{
+    IWLBE_QUEUE *Queue = &Dev->Queues[Use];
+    ULONG Target, Waited;
+    LONG Left;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    NdisAcquireSpinLock(&Dev->TxLock);
+    Target = Queue->WritePtr;
+    NdisReleaseSpinLock(&Dev->TxLock);
+
+    for (Waited = 0; Waited < 1000 && !Dev->Failed; Waited += 10)
+    {
+        NdisAcquireSpinLock(&Dev->TxLock);
+        Left = (LONG)(Target - Queue->ReadPtr);
+        NdisReleaseSpinLock(&Dev->TxLock);
+        if (Left <= 0)
+            return;
+        NdisMSleep(10000);
+    }
+}
+
 static
 BOOLEAN
 NTAPI

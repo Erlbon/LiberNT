@@ -886,3 +886,59 @@ IwlMiniportCancelOidRequest(
     UNREFERENCED_PARAMETER(MiniportAdapterContext);
     UNREFERENCED_PARAMETER(RequestId);
 }
+
+VOID
+IwlHold(IWL_DEVICE *Dev)
+{
+    InterlockedIncrement(&Dev->Busy);
+}
+
+VOID
+IwlRelease(IWL_DEVICE *Dev)
+{
+    LONG Busy = InterlockedDecrement(&Dev->Busy);
+
+    ASSERT(Busy >= 0);
+    if (!Busy && InterlockedCompareExchange(&Dev->PauseState, IWL_PAUSE_PAUSED, IWL_PAUSE_PAUSING) == IWL_PAUSE_PAUSING)
+        NdisMPauseComplete(Dev->AdapterHandle);
+}
+
+NDIS_STATUS
+NTAPI
+IwlMiniportPause(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PNDIS_MINIPORT_PAUSE_PARAMETERS PauseParameters)
+{
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+    LONG Previous;
+
+    UNREFERENCED_PARAMETER(PauseParameters);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    Previous = InterlockedExchange(&Dev->PauseState, IWL_PAUSE_PAUSING);
+    ASSERT(Previous == IWL_PAUSE_RUNNING);
+    DBG_UNREFERENCED_LOCAL_VARIABLE(Previous);
+
+    /* Unless nothing is held, the last IwlRelease completes the pause */
+    if (!Dev->Busy && InterlockedCompareExchange(&Dev->PauseState, IWL_PAUSE_PAUSED, IWL_PAUSE_PAUSING) == IWL_PAUSE_PAUSING)
+        return NDIS_STATUS_SUCCESS;
+    return NDIS_STATUS_PENDING;
+}
+
+NDIS_STATUS
+NTAPI
+IwlMiniportRestart(
+    _In_ NDIS_HANDLE MiniportAdapterContext,
+    _In_ PNDIS_MINIPORT_RESTART_PARAMETERS RestartParameters)
+{
+    IWL_DEVICE *Dev = MiniportAdapterContext;
+    LONG Previous;
+
+    UNREFERENCED_PARAMETER(RestartParameters);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    Previous = InterlockedExchange(&Dev->PauseState, IWL_PAUSE_RUNNING);
+    ASSERT(Previous != IWL_PAUSE_PAUSING);
+    DBG_UNREFERENCED_LOCAL_VARIABLE(Previous);
+    return NDIS_STATUS_SUCCESS;
+}

@@ -1034,10 +1034,29 @@ static VOID TestSurpriseRemoval(VOID)
                NET_BUFFER_LIST_STATUS(&Lists[1]) == NDIS_STATUS_NOT_ACCEPTED);
 }
 
+static VOID TestPause(VOID)
+{
+    NDIS_MINIPORT_PAUSE_PARAMETERS Pause = {0};
+    NDIS_MINIPORT_RESTART_PARAMETERS Restart = {0};
+    NET_BUFFER_LIST List = {0};
+    UCHAR Adapter;
+
+    NewCard(HW_REV_7265D);
+    Dev.AdapterHandle = &Adapter;
+    SendCompletions = 0;
+    HOST_CHECK(Miniport.PauseHandler(&Dev, &Pause) == NDIS_STATUS_SUCCESS);
+    Miniport.SendNetBufferListsHandler(&Dev, &List, 0, 0);
+    HOST_CHECK(SendCompletions == 1 && NET_BUFFER_LIST_STATUS(&List) == NDIS_STATUS_PAUSED);
+    HOST_CHECK(Miniport.RestartHandler(&Dev, &Restart) == NDIS_STATUS_SUCCESS);
+    Miniport.SendNetBufferListsHandler(&Dev, &List, 0, 0);
+    HOST_CHECK(SendCompletions == 2 && NET_BUFFER_LIST_STATUS(&List) == NDIS_STATUS_SUCCESS);
+}
+
 int main(void)
 {
     TestRegistration();
     TestSurpriseRemoval();
+    TestPause();
     TestParser();
     TestIdentify();
     TestStart9260();
