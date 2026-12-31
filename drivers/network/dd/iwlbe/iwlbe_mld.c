@@ -1022,6 +1022,9 @@ IwlSetStaKey(IWL_DEVICE *Wlan, const IWL_KEY_REQUEST *Key)
         return NDIS_STATUS_INVALID_DATA;
     if (Dev->Keys & (1UL << Bit))
     {
+        /* The card encrypts a frame as it leaves, and message 4 of a rekey is still for the old pairwise key */
+        if (!Key->Group)
+            IwlBeDrainQueue(Dev, IwlBeQueueData);
         Status = IwlBeRemoveKey(Dev, Bit);
         if (Status != NDIS_STATUS_SUCCESS)
             return Status;

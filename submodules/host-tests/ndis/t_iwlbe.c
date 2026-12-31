@@ -54,6 +54,8 @@ static struct
     ULONG Answers;              /* how many commands are answered before the firmware hangs */
     BOOLEAN Unordered;          /* other messages come before the answer to a command */
     BOOLEAN NoAck, RefuseAuth, Hidden, NoQueue, Open, SpeedsOff, NoSession;
+    BOOLEAN AirClearsOnSleep;   /* the frames in flight get acknowledged while the driver sleeps */
+    BOOLEAN Rekeying;           /* no frame queued before may be unsent when the pairwise key goes */
     ULONG Channel, Skus, Widths;        /* abilities in the card's memory, and the widths its channels may have */
     UCHAR Offer[128], Grant[128];       /* the access point's elements for the newer rates in its beacon and its answer */
     ULONG OfferLength, GrantLength;
@@ -88,6 +90,7 @@ static ULONG Indicated[64], IndicatedCount, ReceivedLength, ReceivedFrames, Comp
 static UCHAR Received[2048];
 static BOOLEAN KeepReceived;
 static PNET_BUFFER_LIST Kept;
+static ULONG Exemption;
 static LONG Pools, InterruptRegistered, WorkItems;
 static NDIS_IO_WORKITEM_ROUTINE Work;
 static CHAR Order[256];                 /* the first payload byte of the frames that the system got */
@@ -549,6 +552,7 @@ static ULONG Command(ULONG Id, const UCHAR *Data, ULONG Length, PUCHAR Response)
             HOST_CHECK(Length == 80 && Fw.Station && Fw.MacAid && Data[4] == 1 << IWL_AP_STA_ID);
             i = 1 << (Data[8] + (Data[12] & 0x40 ? 0 : 4));
             HOST_CHECK(!!(Fw.Keys & i) == (IwlGet32(Data) == 3) && (Data[12] & 7) == 2);
+            HOST_CHECK(!Card.Rekeying || IwlGet32(Data) != 3 || (Data[12] & 0x40) || Fw.Queue[1].Done == Fw.Queue[1].Read);
             Fw.Keys ^= i;
             break;
         case 0x10D: HOST_CHECK(Length == 1948); break;
@@ -735,6 +739,11 @@ VOID NTAPI NdisMSleep(ULONG Microseconds)
     {
         IwlBeReturn(Device, Kept, 0);
         Kept = NULL;
+    }
+    if (Card.AirClearsOnSleep)
+    {
+        Card.AirClearsOnSleep = FALSE;
+        Acknowledge(1, Fw.Queue[1].Read);
     }
     Interrupt();
     /* The system's worker runs while the driver's own thread sleeps outside a command */
@@ -1039,6 +1048,7 @@ static VOID NewCard(VOID)
     Ordered = 0;
     memset(&Fw, 0, sizeof(Fw));
     Logged = SentFrames = IndicatedCount = ReceivedFrames = CompletedLists = 0;
+    Exemption = 0;
     KeepReceived = FALSE;
     Booted = FALSE;
     WfpmControl = Chick = Boots = DmaActive = EarlyDoorbells = OwnAttempts = ArenaUsed = 0;
@@ -1149,6 +1159,7 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     static UCHAR Frame[2048];
     PMDL First = IoAllocateMdl(Frame, 24 + 16, FALSE, FALSE, NULL), Second = IoAllocateMdl(Frame + 40, Length - 40, FALSE, FALSE, NULL);
     static LIST Memory;
+    static DOT11_EXTSTA_SEND_CONTEXT Context;
     ULONG i, Before = CompletedLists;
 
     for (i = 0; i < Length; i++)
@@ -1165,6 +1176,8 @@ static NDIS_STATUS Send(BOOLEAN Eapol, ULONG Length)
     MmBuildMdlForNonPagedPool(Second);
     First->Next = Second;
     MakeList(&Memory, First, 0, Length);
+    Context.usExemptionActionType = (USHORT)Exemption;
+    NET_BUFFER_LIST_INFO(&Memory.List, MediaSpecificInformation) = &Context;
     IwlBeSendLists(Device, &Memory.List, 0, 0);
     HOST_CHECK(CompletedLists == Before + 1);
     if (NET_BUFFER_LIST_STATUS(&Memory.List) == NDIS_STATUS_SUCCESS)
@@ -1301,6 +1314,14 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
         HOST_CHECK(!Device->CommandBuffer[i]);
 
     HOST_CHECK(Send(FALSE, 1500) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    /* With a pairwise key only what nwifi sends exempt stays in the clear: a rekey is answered encrypted */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_ALWAYS;
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && (SentFlags & 2));
+    HOST_CHECK(Send(FALSE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE;
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Exemption = DOT11_EXEMPT_NO_EXEMPTION;
     ReceiveData(1, 2, FALSE, ENCRYPTED, FALSE);
     CheckReceived(2);
     ReceiveData(2, 3, FALSE, ENCRYPTED, FALSE);
@@ -1334,7 +1355,18 @@ static VOID TestConnection(ULONG Channel, BOOLEAN Unordered, BOOLEAN Hidden)
     HOST_CHECK(i == 118);
 
     /* New keys replace the old ones, and a scan does not end the connection */
+    Acknowledge(1, Fw.Queue[1].Read);
+    Interrupt();
+    /* Message 4 of a rekey is still queued when the new pairwise key is set: it has to leave with the old one */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && !(SentFlags & 2));
+    Card.Rekeying = Card.AirClearsOnSleep = TRUE;
+    HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
+    Card.Rekeying = Card.AirClearsOnSleep = FALSE;
+    /* A card that sends nothing any more does not keep the new key out */
+    HOST_CHECK(Send(TRUE, 150) == NDIS_STATUS_SUCCESS && SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS);
     Card.NoAck = FALSE;
+    Acknowledge(1, Fw.Queue[1].Read);
+    Interrupt();
     HOST_CHECK(SetKey(FALSE, 0) == NDIS_STATUS_SUCCESS && SetKey(TRUE, 2) == NDIS_STATUS_SUCCESS && Fw.Keys == 0x16);
     IwlQueueScan(&Device->Wlan, &Params);
     RunThread();

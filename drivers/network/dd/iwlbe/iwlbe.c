@@ -403,7 +403,7 @@ IwlBeCancelSend(_In_ NDIS_HANDLE MiniportAdapterContext, _In_ PVOID CancelId)
 
 static
 NDIS_STATUS
-IwlBeSendFrame(_In_ IWLBE_DEVICE *Dev, _In_ PNET_BUFFER Buffer)
+IwlBeSendFrame(_In_ IWLBE_DEVICE *Dev, _In_ PNET_BUFFER_LIST List, _In_ PNET_BUFFER Buffer)
 {
     ULONG Length = NET_BUFFER_DATA_LENGTH(Buffer), Offset = NET_BUFFER_CURRENT_MDL_OFFSET(Buffer), Copied = 0, Chunk;
     PMDL Mdl = NET_BUFFER_CURRENT_MDL(Buffer);
@@ -422,7 +422,7 @@ IwlBeSendFrame(_In_ IWLBE_DEVICE *Dev, _In_ PNET_BUFFER Buffer)
         RtlCopyMemory(Frame + Copied, Data + Offset, Chunk);
         Copied += Chunk;
     }
-    return Copied == Length ? IwlTxData(&Dev->Wlan, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
+    return Copied == Length ? IwlTxData(&Dev->Wlan, List, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
 }
 
 static
@@ -445,7 +445,7 @@ IwlBeSendLists(
     {
         Status = NDIS_STATUS_SUCCESS;
         for (Buffer = NET_BUFFER_LIST_FIRST_NB(List); Buffer && Status == NDIS_STATUS_SUCCESS; Buffer = NET_BUFFER_NEXT_NB(Buffer))
-            Status = IwlBeSendFrame(Dev, Buffer);
+            Status = IwlBeSendFrame(Dev, List, Buffer);
         NET_BUFFER_LIST_STATUS(List) = Status;
     }
     NdisMSendNetBufferListsComplete(Dev->Wlan.AdapterHandle, NetBufferLists,

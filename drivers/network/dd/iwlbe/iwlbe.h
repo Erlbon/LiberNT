@@ -415,6 +415,7 @@ NDIS_STATUS IwlBeCommand(_Inout_ IWLBE_DEVICE *Dev, _In_ ULONG Id, _In_reads_byt
 NDIS_STATUS IwlBeQueueFrame(_Inout_ IWLBE_DEVICE *Dev, _In_ IWLBE_QUEUE_USE Use, _In_reads_bytes_(Length) const UCHAR *Frame,
                             _In_ ULONG Length, _In_ ULONG Flags);
 VOID IwlBeReclaim(_Inout_ IWLBE_DEVICE *Dev, _In_ ULONG QueueId, _In_ ULONG Index);
+VOID IwlBeDrainQueue(_Inout_ IWLBE_DEVICE *Dev, _In_ IWLBE_QUEUE_USE Use);
 
 /* iwlbe_mld.c */
 NDIS_STATUS IwlBeConfigure(_Inout_ IWLBE_DEVICE *Dev, _In_ const IWLBE_FIRMWARE *Firmware);

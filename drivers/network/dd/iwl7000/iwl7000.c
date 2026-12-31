@@ -458,7 +458,7 @@ IwlMiniportSendNetBufferLists(
                     Copied += Chunk;
                 }
             }
-            NET_BUFFER_LIST_STATUS(Nbl) = Copied == Length && Length ? IwlTxData(Dev, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
+            NET_BUFFER_LIST_STATUS(Nbl) = Copied == Length && Length ? IwlTxData(Dev, Nbl, Frame, Length) : NDIS_STATUS_INVALID_LENGTH;
             if (NET_BUFFER_LIST_STATUS(Nbl) != NDIS_STATUS_SUCCESS)
                 break;
         }

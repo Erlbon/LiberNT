@@ -471,19 +471,15 @@ IwlDataTxOk(const UCHAR *Frame, ULONG Length, const UCHAR *Own, const UCHAR *Bss
 }
 
 /*
- * How a frame IwlDataTxOk took leaves: EAPOL in the clear (nwifi sends it exempt from encryption),
- * other data encrypted with the pairwise key once there is one. On a secure connection data before
- * the key is refused (returns FALSE) so nothing leaks in the clear; an open connection sends in the clear.
+ * How a frame IwlDataTxOk took leaves: encrypted with the pairwise key once there is one, except EAPOL that
+ * nwifi sends exempt (the first handshake, and message 3 again; a rekey it answers encrypted). On a secure
+ * connection data before the key is refused (returns FALSE) so nothing leaks in the clear.
  */
 BOOLEAN
-IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect)
+IwlDataTxProtect(BOOLEAN Eapol, BOOLEAN Exempt, BOOLEAN Secure, BOOLEAN PairwiseKey, PBOOLEAN Protect)
 {
-    *Protect = FALSE;
-    if (Eapol)
-        return TRUE;
-    if (PairwiseKey)
-        *Protect = TRUE;
-    return PairwiseKey || !Secure;
+    *Protect = PairwiseKey && !(Eapol && Exempt);
+    return Eapol || PairwiseKey || !Secure;
 }
 
 /* ---- the connect thread: needs the NT kernel and the card, built only ---- */
@@ -1083,9 +1079,10 @@ IwlFreeRxNbl(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl)
  * (RESOURCES, and the sender backs off). A full ring is RESOURCES too.
  */
 NDIS_STATUS
-IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
+IwlTxData(IWL_DEVICE *Dev, PNET_BUFFER_LIST Nbl, const UCHAR *Frame, ULONG Length)
 {
-    BOOLEAN Protect, Eapol;
+    PDOT11_EXTSTA_SEND_CONTEXT Context = NET_BUFFER_LIST_INFO(Nbl, MediaSpecificInformation);
+    BOOLEAN Protect, Eapol, Exempt;
     NDIS_STATUS Status;
 
     if (Dev->MlmeState != IWL_MLME_CONNECTED)
@@ -1093,7 +1090,8 @@ IwlTxData(IWL_DEVICE *Dev, const UCHAR *Frame, ULONG Length)
     if (!IwlDataTxOk(Frame, Length, Dev->MacAddress, Dev->ConnBssid))
         return NDIS_STATUS_NOT_SUPPORTED;
     Eapol = RtlEqualMemory(Frame + IWL_HDR_SIZE_NONQOS, IwlEapolSnap, sizeof(IwlEapolSnap));
-    if (!IwlDataTxProtect(Eapol, Dev->ConnSecure, Dev->PairwiseKey != 0, &Protect))
+    Exempt = Context && Context->usExemptionActionType == DOT11_EXEMPT_ALWAYS;
+    if (!IwlDataTxProtect(Eapol, Exempt, Dev->ConnSecure, Dev->PairwiseKey != 0, &Protect))
         return NDIS_STATUS_INVALID_STATE;
     if (Dev->Tx.CmdPending)
         return NDIS_STATUS_RESOURCES;
