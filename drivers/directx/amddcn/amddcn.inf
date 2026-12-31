@@ -1,0 +1,57 @@
+; LiberNT driver for the display engine of Radeon graphics in Ryzen 4000 processors; install by hand, for testing
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%LiberNT%
+DriverVer=12/29/2026,1.0.0.0
+CatalogFile=amddcn.cat
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+amddcn.sys=1
+
+[Manufacturer]
+%StdMfg%=StdMfg
+
+[StdMfg]
+%AmdDcn.DeviceDesc%=AmdDcn_Install,PCI\VEN_1002&DEV_1636
+
+[AmdDcn_Install]
+CopyFiles=AmdDcn_Files
+AddReg=AmdDcn_SoftwareSettings
+
+[AmdDcn_Files]
+amddcn.sys
+
+[AmdDcn_SoftwareSettings]
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,framebuf
+HKR,,VgaCompatible,%REG_DWORD%,0
+HKR,,"Device Description",%REG_SZ%,"%AmdDcn.DeviceDesc%"
+
+[AmdDcn_Install.Services]
+AddService=amddcn,0x00000002,AmdDcn_Service
+
+[AmdDcn_Service]
+DisplayName=%AmdDcn.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%12%\amddcn.sys
+LoadOrderGroup=Video
+
+[Strings]
+LiberNT="LiberNT Project"
+DiskName="LiberNT AMD Radeon Display Driver"
+StdMfg="Advanced Micro Devices, Inc."
+AmdDcn.DeviceDesc="AMD Radeon Graphics (LiberNT, experimental)"
+AmdDcn.ServiceDesc="LiberNT AMD Radeon Display Driver"
+REG_MULTI_SZ=0x00010000
+REG_DWORD=0x00010001
+REG_SZ=0x00000000

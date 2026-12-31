@@ -23,6 +23,7 @@ host_c_test(NAME dxgkrnl.invalid_memory_ranges SOURCE t_invalid_memory_ranges.c 
             SOURCES ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/object_core.c
                     ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/vidmm_worker_drain_core.c)
 host_c_test(NAME dxgkrnl.softgpu_display_off SOURCE t_softgpu_display_off.c COMPONENT softgpu)
+host_c_test(NAME dxgkrnl.softgpu_refresh SOURCE t_softgpu_refresh.c COMPONENT softgpu)
 host_c_test(NAME dxgkrnl.map_memory SOURCE t_map_memory.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.first_frame_visible SOURCE t_first_frame.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.flip_source_size SOURCE t_flip_source_size.c COMPONENT dxgkrnl)
@@ -72,6 +73,12 @@ host_c_test(NAME dxgkrnl.dependent_engine_reset SOURCE t_dependent_engine_reset.
 host_c_test(NAME dxgkrnl.reset_suffix_terminal SOURCE t_reset_suffix_terminal.c COMPONENT dxgkrnl)
 host_c_test(NAME dxgkrnl.softgpu_acpi_panel SOURCE t_softgpu_acpi_panel.c COMPONENT softgpu)
 host_c_test(NAME dxgkrnl.tegradc SOURCE t_tegradc.c COMPONENT softgpu)
+host_c_test(NAME dxgkrnl.amddcn_atom SOURCE t_amddcn_atom.c
+            OPTIONS -fsanitize=address,undefined
+            LIBS -fsanitize=address,undefined)
+host_c_test(NAME dxgkrnl.amddcn_mode SOURCE t_amddcn_mode.c
+            OPTIONS -fsanitize=address,undefined
+            LIBS -fsanitize=address,undefined)
 host_c_test(NAME dxgkrnl.hung_device_fences SOURCE t_hung_device_fences.c COMPONENT dxgkrnl
             SOURCES ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/sync.c
                     ${REACTOS_HOST_SOURCE_ROOT}/drivers/directx/dxgkrnl/sync_wait_core.c

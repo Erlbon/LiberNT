@@ -6160,8 +6160,39 @@ PdoWriteConfig(
 }
 
 static
+BOOLEAN
+PdoHoldsFirmwareDisplay(
+    _In_ PPDO_DEVICE_EXTENSION DeviceExtension)
+{
+    LOADER_PARAMETER_FRAMEBUFFER FrameBuffer;
+    ULONGLONG Base, Length, MaximumAddress, Address;
+    ULONG Flags;
+    UCHAR Bar, NextBar;
+
+    if (PCI_CONFIGURATION_TYPE(&DeviceExtension->PciDevice->PciConfig) != PCI_DEVICE_TYPE ||
+        !InbvGetGopFrameBufferInfo(&FrameBuffer) || FrameBuffer.FrameBufferBase.QuadPart == 0)
+    {
+        return FALSE;
+    }
+
+    Address = (ULONGLONG)FrameBuffer.FrameBufferBase.QuadPart;
+    for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES; Bar = NextBar)
+    {
+        if (!PdoGetRangeLength(DeviceExtension, Bar, &Base, &Length, &Flags, &NextBar, &MaximumAddress))
+            return FALSE;
+        ASSERT(NextBar > Bar);
+        if (!(Flags & PCI_ADDRESS_IO_SPACE) && Address >= Base && Address - Base < Length)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* A removed function that holds the firmware's picture keeps its memory: the basic display goes on drawing there */
+static
 VOID
-PciPdoDisableDecodes(_Inout_ PPDO_DEVICE_EXTENSION DeviceExtension)
+PciPdoDisableDecodes(
+    _Inout_ PPDO_DEVICE_EXTENSION DeviceExtension,
+    _In_ BOOLEAN KeepMemory)
 {
     USHORT Command;
     USHORT DisabledCommand;
@@ -6177,6 +6208,8 @@ PciPdoDisableDecodes(_Inout_ PPDO_DEVICE_EXTENSION DeviceExtension)
     }
 
     DisabledCommand = Command & ~(PCI_ENABLE_IO_SPACE | PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER);
+    if (KeepMemory)
+        DisabledCommand |= Command & PCI_ENABLE_MEMORY_SPACE;
     if (DisabledCommand != Command && PciPdoSetBusDataByOffset(DeviceExtension, &DisabledCommand, FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(DisabledCommand)) != sizeof(DisabledCommand))
     {
         DPRINT1("PCI PDO: failed to disable command decoding for %u:%02x:%02x.%u\n", PciPdoGetSegment(DeviceExtension), (UCHAR)DeviceExtension->PciDevice->BusNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.DeviceNumber, DeviceExtension->PciDevice->SlotNumber.u.bits.FunctionNumber);
@@ -6255,7 +6288,7 @@ PdoPowerDownForRemove(
     NTSTATUS Status;
 
     if (!Device->Reported || Device->IsDebuggingDevice ||
-        DeviceExtension->Common.DevicePowerState == PowerDeviceD3)
+        DeviceExtension->Common.DevicePowerState == PowerDeviceD3 || PdoHoldsFirmwareDisplay(DeviceExtension))
     {
         return;
     }
@@ -6463,7 +6496,8 @@ PdoPnpControl(
         case IRP_MN_STOP_DEVICE:
         case IRP_MN_SURPRISE_REMOVAL:
             DeviceExtension->Started = FALSE;
-            PciPdoDisableDecodes(DeviceExtension);
+            PciPdoDisableDecodes(DeviceExtension,
+                                 IrpSp->MinorFunction == IRP_MN_SURPRISE_REMOVAL && PdoHoldsFirmwareDisplay(DeviceExtension));
             PciPdoFreeMsixConfig(DeviceExtension->PciDevice);
             PciPdoReleaseMessageRoutes(DeviceExtension);
             Status = STATUS_SUCCESS;
@@ -6472,7 +6506,7 @@ PdoPnpControl(
         case IRP_MN_REMOVE_DEVICE:
             DeviceExtension->Started = FALSE;
             PdoCompleteWaitWake(DeviceExtension, STATUS_NO_SUCH_DEVICE);
-            PciPdoDisableDecodes(DeviceExtension);
+            PciPdoDisableDecodes(DeviceExtension, PdoHoldsFirmwareDisplay(DeviceExtension));
             PciPdoFreeMsixConfig(DeviceExtension->PciDevice);
             PciPdoReleaseMessageRoutes(DeviceExtension);
             IoReleaseRemoveLockAndWait(&DeviceExtension->RemoveLock, Irp);

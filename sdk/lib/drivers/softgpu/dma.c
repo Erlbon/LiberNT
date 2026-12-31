@@ -1408,13 +1408,20 @@ SoftGpuDpcRoutine(
 }
 
 
-#define SOFTGPU_VSYNC_PERIOD_100NS 166667ULL
+static ULONGLONG
+SoftGpuVsyncPeriod(
+    _In_ PSOFTGPU_DEVICE Device)
+{
+    ULONG Refresh = SoftGpuModeRefresh(Device, Device->CurrentMode);
+
+    return (10000000000ULL + Refresh / 2) / Refresh;
+}
 
 VOID
 SoftGpuVsyncTimerUpdateLocked(
     _Inout_ PSOFTGPU_DEVICE Device)
 {
-    ULONGLONG Now, Due;
+    ULONGLONG Now, Due, Period;
     ULONG NodeOrdinal;
     BOOLEAN Needed;
 
@@ -1438,13 +1445,31 @@ SoftGpuVsyncTimerUpdateLocked(
         return;
     }
 
+    Period = SoftGpuVsyncPeriod(Device);
     Now = KeQueryInterruptTime();
-    if (Device->VsyncPhaseOrigin == 0 || Device->VsyncPhaseOrigin > Now + SOFTGPU_VSYNC_PERIOD_100NS)
+    if (Device->VsyncPhaseOrigin == 0 || Device->VsyncPhaseOrigin > Now + Period)
         Device->VsyncPhaseOrigin = Now;
-    Due = SOFTGPU_VSYNC_PERIOD_100NS - ((Now - Device->VsyncPhaseOrigin) % SOFTGPU_VSYNC_PERIOD_100NS);
-    ASSERT(Due != 0 && Due <= SOFTGPU_VSYNC_PERIOD_100NS);
-    ExSetTimer(Device->VsyncTimer, -(LONGLONG)Due, SOFTGPU_VSYNC_PERIOD_100NS, NULL);
+    Due = Period - ((Now - Device->VsyncPhaseOrigin) % Period);
+    ASSERT(Due != 0 && Due <= Period);
+    ExSetTimer(Device->VsyncTimer, -(LONGLONG)Due, Period, NULL);
     Device->VsyncTimerRunning = TRUE;
+}
+
+VOID
+SoftGpuVsyncTimerModeChanged(
+    _Inout_ PSOFTGPU_DEVICE Device)
+{
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&Device->FenceLock, &OldIrql);
+    if (Device->VsyncTimerRunning)
+    {
+        ExCancelTimer(Device->VsyncTimer, NULL);
+        Device->VsyncTimerRunning = FALSE;
+    }
+    Device->VsyncPhaseOrigin = 0;
+    SoftGpuVsyncTimerUpdateLocked(Device);
+    KeReleaseSpinLock(&Device->FenceLock, OldIrql);
 }
 
 VOID
